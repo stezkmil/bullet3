@@ -5,6 +5,7 @@
 #include "BulletSoftBody/btDeformableMultiBodyConstraintSolver.h"
 #include "BulletSoftBody/btDeformableBodySolver.h"
 #include "BulletSoftBody/btDeformableLinearElasticityForce.h"
+#include "BulletSoftBody/btDeformableGravityForce.h"
 #include "BulletSoftBody/btSoftBodyRigidBodyCollisionConfiguration.h"
 #include "BulletCollision/BroadphaseCollision/btDbvtBroadphase.h"
 #include "BulletCollision/CollisionDispatch/btCollisionDispatcher.h"
@@ -222,6 +223,77 @@ TEST_F(DeformableAnchorWorld, ImplicitLineSearchConservesMomentum)
 TEST_F(DeformableAnchorWorld, ImplicitProjectionConservesMomentum)
 {
     runDampedCable(btScalar(0.01), true, false, true, false, true);
+}
+
+// A tetrahedron held at three nodes (frozen directly or anchored to a static rigid) hangs under gravity.
+// Returns the largest drift of a held node and the sag of the free node.
+static std::pair<btScalar, btScalar> hangHeldTetra(bool implicit, bool projection, bool staticAnchors)
+{
+	btSoftBodyRigidBodyCollisionConfiguration configuration;
+	btCollisionDispatcher dispatcher(&configuration);
+	btDbvtBroadphase broadphase;
+	btDeformableMultiBodyConstraintSolver constraints;
+	btDeformableBodySolver solver;
+	btDeformableMultiBodyDynamicsWorld world(&dispatcher, &broadphase, &constraints, &configuration, &solver);
+	constraints.setDeformableSolver(&solver);
+	world.setImplicit(implicit);
+	world.setUseProjection(projection);
+	solver.setMaxNewtonIterations(10);
+	solver.setNewtonTolerance(1e-6);
+	world.setGravity(btVector3(0, 0, 0));
+	const btVector3 positions[] = {btVector3(0, 0, 0), btVector3(1, 0, 0), btVector3(0, 1, 0), btVector3(0, 0, 1)};
+	const btScalar masses[] = {1, 1, 1, 1};
+	btSoftBody soft(&world.getWorldInfo(), 4, positions, masses);
+	soft.appendTetra(0, 1, 2, 3);
+	soft.initializeDmInverse();
+	soft.m_tetraScratches.resize(1);
+	soft.m_tetraScratchesTn.resize(1);
+	soft.m_cfg.collisions = 0;
+	world.addSoftBody(&soft, 1, 0);
+	btDeformableLinearElasticityForce material(10000, 10000, 0, 1);
+	world.addForce(&soft, &material);
+	btDeformableGravityForce gravity(btVector3(0, 0, -10));
+	world.addForce(&soft, &gravity);
+	btBoxShape shape(btVector3(1, 1, 1));
+	btRigidBody fixedRigid(0, nullptr, &shape);
+	world.addRigidBody(&fixedRigid, 1, 0);
+	for (int n = 0; n < 3; ++n)
+	{
+		if (staticAnchors)
+			soft.appendDeformableAnchor(n, &fixedRigid, 0);
+		else
+			soft.m_nodes[n].m_frozen = 1;
+	}
+	btScalar drift = 0;
+	for (int step = 0; step < 300; ++step)
+	{
+		world.stepSimulation(btScalar(0.002), 0);
+		for (int n = 0; n < 3; ++n) drift = btMax(drift, (soft.m_nodes[n].m_x - positions[n]).length());
+	}
+	const btScalar sag = positions[3].z() - soft.m_nodes[3].m_x.z();
+	if (staticAnchors)
+		for (int n = 0; n < 3; ++n) soft.removeDeformableAnchor(n);
+	world.removeRigidBody(&fixedRigid);
+	world.removeForce(&gravity);
+	world.removeForce(&material);
+	world.removeSoftBody(&soft);
+	return {drift, sag};
+}
+
+TEST(DeformableHeldTetra, EveryCpuModeHoldsNodesAndSagsAlike)
+{
+	const auto reference = hangHeldTetra(false, false, false);
+	EXPECT_GT(reference.second, 1e-4);
+	for (const bool implicit : {false, true})
+		for (const bool projection : {false, true})
+			for (const bool staticAnchors : {false, true})
+			{
+				const auto [drift, sag] = hangHeldTetra(implicit, projection, staticAnchors);
+				EXPECT_LT(drift, 1e-9) << "implicit " << implicit << " projection " << projection << " anchors " << staticAnchors;
+				// Implicit integration damps differently, so it is only compared within its own scheme.
+				const auto expected = implicit ? hangHeldTetra(true, false, false).second : reference.second;
+				EXPECT_NEAR(sag, expected, 1e-3 * expected) << "implicit " << implicit << " projection " << projection << " anchors " << staticAnchors;
+			}
 }
 
 int main(int argc, char** argv)

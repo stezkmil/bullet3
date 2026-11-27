@@ -51,6 +51,9 @@ public:
 		A.precondition(r, z);
 		A.project(z);
 		btScalar r_dot_z = this->dot(z, r);
+		// A projected zero right-hand side (only prescribed boundary velocities drive the solve) gives no scale; measure
+		// progress against the initial residual instead, or the relative test can never pass and the solve divides 0 by 0.
+		if (!(d0 > 0)) d0 = btMin(btScalar(1), r_dot_z);
 		if (r_dot_z <= Base::m_tolerance * d0)
 		{
 			if (verbose)
@@ -67,7 +70,8 @@ public:
 			// temp = A*p
 			A.multiply(p, temp);
 			A.project(temp);
-			if (this->dot(p, temp) < 0)
+			const btScalar pAp = this->dot(p, temp);
+			if (pAp < 0)
 			{
 				if (verbose)
 					std::cout << "Encountered negative direction in CG!" << std::endl;
@@ -77,8 +81,10 @@ public:
 				}
 				return k;
 			}
+			// No curvature left means the search direction vanished: the residual is already exact.
+			if (!(pAp > 0)) return k;
 			// alpha = r^T * z / (p^T * A * p)
-			btScalar alpha = r_dot_z_new / this->dot(p, temp);
+			btScalar alpha = r_dot_z_new / pAp;
 			//  x += alpha * p;
 			this->multAndAddTo(alpha, p, x);
 			//  r -= alpha * temp;
