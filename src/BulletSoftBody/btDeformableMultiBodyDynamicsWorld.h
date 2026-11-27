@@ -20,9 +20,11 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <utility>
 struct btDeformableGpuXpbdTgsWorld;
 #include "btSoftMultiBodyDynamicsWorld.h"
 #include "btDeformableLagrangianForce.h"
+#include "btDeformableSoftLink.h"
 #include "btDeformableMassSpringForce.h"
 // #include "btDeformableBodySolver.h"
 #include "btDeformableMultiBodyConstraintSolver.h"
@@ -52,6 +54,7 @@ struct btGpuXpbdTgsWorldTarget
 	int node;
 	btVector3 position; // World position in scene units, reached at the end of the next step.
 };
+
 
 typedef btAlignedObjectArray<btSoftBody*> btSoftBodyArray;
 
@@ -85,6 +88,7 @@ class btDeformableMultiBodyDynamicsWorld : public btMultiBodyDynamicsWorld
 	int m_gpuXpbdTgsMaterialMode = 0;
 	btScalar m_gpuXpbdTgsMaxMassRatio = 50;
 	std::vector<btGpuXpbdTgsWorldTarget> m_gpuXpbdTgsTargets;
+	std::vector<btDeformableSoftLink> m_deformableSoftLinks;
 	btSoftBody* m_gpuXpbdTgsSettlingBody = nullptr;
 	btScalar m_gpuXpbdTgsSettlingSpeed = 0, m_gpuXpbdTgsSettlingDamping = 0;
 	std::shared_ptr<btDeformableGpuXpbdTgsWorld> m_gpuXpbdTgsWorld;
@@ -132,6 +136,11 @@ public:
 	void setGpuXpbdTgsSolver(bool enabled, btScalar metersPerUnit = 1, int substeps = 16, int iterations = 50, btScalar maxMassRatio = 50, int materialMode = 0);
 	bool setGpuXpbdTgsKinematicTargets(const std::vector<btGpuXpbdTgsWorldTarget>& targets);
 	void clearGpuXpbdTgsKinematicTargets(btSoftBody* body = nullptr);
+	// Links each (nodeA, nodeB) pair at the current node positions, keeping their present offset.
+	// Returns the number of links added, or -1 (nothing added) for invalid bodies or node indices.
+	int appendDeformableSoftLinks(btSoftBody* bodyA, btSoftBody* bodyB, const std::vector<std::pair<int, int>>& nodePairs, int userIndex);
+	int removeDeformableSoftLinksByUserIndex(int userIndex);
+	const std::vector<btDeformableSoftLink>& getDeformableSoftLinks() const { return m_deformableSoftLinks; }
 	// Settling is evaluated on the GPU. Speed is in scene units/s; damping is in 1/s.
 	bool setGpuXpbdTgsSettling(btSoftBody* body, btScalar speed, btScalar damping);
 	bool hasDeformableStepFailed() const { return m_deformableStepFailed; }

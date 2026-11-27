@@ -614,6 +614,80 @@ void btDeformableContactProjection::setLagrangeMultiplier()
 			m_lagrangeMultipliers.push_back(lm);
 		}
 	}
+
+	m_hasSoftLinkRows = false;
+	if (!m_softLinks || m_softLinkTimeStep <= 0) return;
+	// The explicit uncoupled solve advances v + splitv; the other solves advance the physical velocity only.
+	const bool splitInSolve = !m_softLinkImplicit && !m_coupleDynamicAnchors;
+	for (size_t l = 0; l < m_softLinks->size(); ++l)
+	{
+		const btDeformableSoftLink& link = (*m_softLinks)[l];
+		if (!link.valid()) continue;
+		btSoftBody::Node* nodes[5];
+		btScalar weights[5];
+		const int count = link.terms(nodes, weights);
+		LagrangeMultiplier lm;
+		lm.m_softLink = &link;
+		lm.m_num_nodes = 0;
+		lm.m_num_constraints = 3;
+		lm.m_dirs[0] = btVector3(1, 0, 0);
+		lm.m_dirs[1] = btVector3(0, 1, 0);
+		lm.m_dirs[2] = btVector3(0, 0, 1);
+		// Removing the whole positional error in one step keeps the link as rigid as an anchor; it is normally only solver round-off.
+		btVector3 target = -link.error() / m_softLinkTimeStep;
+		for (int k = 0; k < count; ++k)
+		{
+			const btSoftBody* body = k == 0 ? link.bodyA : link.bodyB;
+			btSoftBody::Node* node = nodes[k];
+			if (body->isActive() && !body->isStaticObject() && node->m_frozen <= 0 && node->m_im > 0)
+			{
+				lm.m_indices[lm.m_num_nodes] = node->index;
+				lm.m_weights[lm.m_num_nodes] = weights[k];
+				++lm.m_num_nodes;
+				if (!splitInSolve) target -= node->m_splitv * weights[k];
+			}
+			else
+				target -= (node->m_v + node->m_splitv) * weights[k];
+		}
+		if (lm.m_num_nodes == 0) continue;
+		lm.m_softLinkTarget = target;
+		m_lagrangeMultipliers.push_back(lm);
+		m_hasSoftLinkRows = true;
+	}
+}
+
+void btDeformableContactProjection::projectSoftLinks(btScalar timeStep, int iterations)
+{
+	if (!m_softLinks || m_softLinks->empty() || timeStep <= 0) return;
+	for (int iteration = 0; iteration < iterations; ++iteration)
+	{
+		btScalar worst = 0;
+		for (size_t l = 0; l < m_softLinks->size(); ++l)
+		{
+			const btDeformableSoftLink& link = (*m_softLinks)[l];
+			if (!link.valid()) continue;
+			btSoftBody::Node* nodes[5];
+			btScalar weights[5];
+			bool movable[5];
+			const int count = link.terms(nodes, weights);
+			// Velocity making the end-of-step position error zero, as integrated with v + splitv.
+			btVector3 residual = link.error() / timeStep;
+			btScalar response = 0;
+			for (int k = 0; k < count; ++k)
+			{
+				// Sleeping bodies are still integrated with their remaining velocity, so they must be corrected too.
+				const btSoftBody* body = k == 0 ? link.bodyA : link.bodyB;
+				movable[k] = !body->isStaticObject() && nodes[k]->m_frozen <= 0 && nodes[k]->m_im > 0;
+				residual += (nodes[k]->m_v + nodes[k]->m_splitv) * weights[k];
+				if (movable[k]) response += weights[k] * weights[k] * nodes[k]->m_im;
+			}
+			if (response <= 0) continue;
+			worst = btMax(worst, residual.length2());
+			for (int k = 0; k < count; ++k)
+				if (movable[k]) nodes[k]->m_v -= residual * (weights[k] * nodes[k]->m_im / response);
+		}
+		if (worst == 0) break;
+	}
 }
 
 //
@@ -693,4 +767,5 @@ void btDeformableContactProjection::reinitialize(bool nodeUpdated)
 	m_projections.clear();
 #endif
 	m_lagrangeMultipliers.clear();
+	m_hasSoftLinkRows = false;
 }

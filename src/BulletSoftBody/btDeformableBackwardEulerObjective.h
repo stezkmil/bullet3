@@ -183,6 +183,18 @@ public:
 					- m_backupVelocity[anchor.m_node->index];
 				continue;
 			}
+			if (lm.m_softLink)
+			{
+				// Explicit solves for dv; Newton solves for the increment of the current m_dv.
+				btVector3 value = lm.m_softLinkTarget;
+				for (int n = 0; n < lm.m_num_nodes; ++n)
+				{
+					const int index = lm.m_indices[n];
+					value -= (m_backupVelocity[index] + (m_implicit ? m_dv[index] : btVector3(0, 0, 0))) * lm.m_weights[n];
+				}
+				extended_residual[offset + i] = value;
+				continue;
+			}
 
 			extended_residual[offset + i].setZero();
 			for (int d = 0; d < lm.m_num_constraints; ++d)

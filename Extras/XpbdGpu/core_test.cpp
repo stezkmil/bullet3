@@ -272,6 +272,15 @@ void testRigidCoupling(const btGpuXpbdTgsApi* api,void* world)
     anchor={softEndpoint(0),softEndpoint(1),0};
     require(api->upload(world,2,pair,0,nullptr)&&api->attachments(world,1,&anchor)&&api->step(world,&step)&&api->download(world,2,pair),"soft-soft attachment");
     require(std::fabs(pair[0].velocity.x-1./3)<tolerance(1.e-12)&&std::fabs(pair[1].velocity.x-1./3)<tolerance(1.e-12),"soft-soft attachment impulse balance");
+    // Signed weights embed a point outside the target element; the impulse still conserves momentum.
+    btGpuXpbdNode line[3]={{{-1,0,0},1,{1,0,0},0},{{0,0,0},1,{0,0,0},0},{{1,0,0},1,{0,0,0},0}};
+    anchor={softEndpoint(0),softEndpoint(1),0};anchor.b.nodes[1]=2;anchor.b.weights[0]=2;anchor.b.weights[1]=-1;
+    require(api->upload(world,3,line,0,nullptr)&&api->attachments(world,1,&anchor)&&api->step(world,&step)&&api->download(world,3,line),"extrapolated soft-soft attachment");
+    require(std::fabs(line[0].velocity.x-5./6)<tolerance(1.e-12)&&std::fabs(line[1].velocity.x-1./3)<tolerance(1.e-12)&&std::fabs(line[2].velocity.x+1./6)<tolerance(1.e-12),
+        "extrapolated attachment effective mass uses squared weights");
+    require(std::fabs(line[0].position.x-(2*line[1].position.x-line[2].position.x))<tolerance(1.e-10),"extrapolated attachment holds embedded point");
+    anchor.b.weights[0]=100;anchor.b.weights[1]=-99;require(!api->attachments(world,1,&anchor),"excessive extrapolation rejected");
+    anchor.b.weights[0]=2;anchor.b.weights[1]=-.5;require(!api->attachments(world,1,&anchor),"signed weights must still sum to one");
     anchor={softEndpoint(0),softEndpoint(-1),0};node={ {0,0,0},1,{1,0,0},0 };
     require(api->upload(world,1,&node,0,nullptr)&&api->attachments(world,1,&anchor)&&api->step(world,&step)&&api->download(world,1,&node),"world attachment");
     require(std::fabs(node.position.x)<tolerance(1.e-12)&&std::fabs(node.velocity.x)<tolerance(1.e-12),"world attachment holds node");

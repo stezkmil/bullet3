@@ -686,14 +686,15 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
             if(e.rigid>=0) entities.push_back(s.count+e.rigid);
             else
             {
-                float sum=0;bool supported=false;
+                // Signed weights extrapolate an embedded point from a nearby tetrahedron (soft-to-soft links).
+                float sum=0,magnitude=0;bool supported=false;
                 for(int j=0;j<4;++j)
                 {
-                    if(e.nodes[j]< -1||e.nodes[j]>=s.count||!std::isfinite(e.weights[j])||e.weights[j]<0||
+                    if(e.nodes[j]< -1||e.nodes[j]>=s.count||!std::isfinite(e.weights[j])||std::fabs(e.weights[j])>64||
                        (e.nodes[j]<0&&e.weights[j]!=0)) {s.error="Invalid attachment weights";return 0;}
-                    if(e.nodes[j]>=0&&e.weights[j]>0) {entities.push_back(e.nodes[j]);sum+=e.weights[j];supported=true;}
+                    if(e.nodes[j]>=0&&e.weights[j]!=0) {entities.push_back(e.nodes[j]);sum+=e.weights[j];magnitude+=std::fabs(e.weights[j]);supported=true;}
                 }
-                if(supported&&std::fabs(sum-1)>2.e-6f) {s.error="Attachment weights must sum to one";return 0;}
+                if(supported&&std::fabs(sum-1)>2.e-6f*std::max(1.f,magnitude)) {s.error="Attachment weights must sum to one";return 0;}
             }
         }
         std::sort(entities.begin(),entities.end());

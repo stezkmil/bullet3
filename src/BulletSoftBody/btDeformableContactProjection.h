@@ -20,6 +20,7 @@
 #include "BulletDynamics/Featherstone/btMultiBodyLinkCollider.h"
 #include "BulletDynamics/Featherstone/btMultiBodyConstraint.h"
 #include "btDeformableContactConstraint.h"
+#include "btDeformableSoftLink.h"
 #include "LinearMath/btHashMap.h"
 #include "LinearMath/btReducedVector.h"
 #include "LinearMath/btModifiedGramSchmidt.h"
@@ -29,11 +30,14 @@
 struct LagrangeMultiplier
 {
 	const btSoftBody::DeformableNodeRigidAnchor* m_dynamicAnchor = nullptr;
+	// Soft links prescribe sum(weight * (backup + dv)) = m_softLinkTarget instead of preserving the contact velocity.
+	const btDeformableSoftLink* m_softLink = nullptr;
+	btVector3 m_softLinkTarget;
 	int m_num_constraints;  // Number of constraints
 	int m_num_nodes;        // Number of nodes in these constraints
-	btScalar m_weights[3];  // weights of the nodes involved, same size as m_num_nodes
+	btScalar m_weights[5];  // weights of the nodes involved, same size as m_num_nodes
 	btVector3 m_dirs[3];    // Constraint directions, same size of m_num_constraints;
-	int m_indices[3];       // indices of the nodes involved, same size as m_num_nodes;
+	int m_indices[5];       // indices of the nodes involved, same size as m_num_nodes;
 };
 
 class btDeformableContactProjection
@@ -97,6 +101,14 @@ public:
 	virtual void setLagrangeMultiplier();
 	bool m_coupleDynamicAnchors = false;
 	bool m_deferDynamicAnchors = false;
+
+	// Soft-to-soft links owned by the world; set before setLagrangeMultiplier together with the step settings.
+	const std::vector<btDeformableSoftLink>* m_softLinks = nullptr;
+	btScalar m_softLinkTimeStep = 0;
+	bool m_softLinkImplicit = false;
+	bool m_hasSoftLinkRows = false;
+	// Gauss-Seidel velocity projection making every link exact at the end of the step; conserves linear momentum.
+	void projectSoftLinks(btScalar timeStep, int iterations);
 
 	void checkConstraints(const TVStack& x);
 };

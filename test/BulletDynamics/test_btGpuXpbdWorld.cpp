@@ -406,6 +406,104 @@ static void testAnchoredWorld(btScalar metersPerUnit)
     world.removeForce(&soft,&material);world.removeSoftBody(&soft);
 }
 
+static btScalar softLinkResidual(const btDeformableSoftLink& link)
+{
+    btVector3 target=link.offset;
+    if(link.tetraB<0) target+=link.bodyB->m_nodes[link.nodeB].m_x;
+    else for(int j=0;j<4;++j) target+=link.bodyB->m_tetras[link.tetraB].m_n[j]->m_x*link.weightsB[j];
+    return (link.bodyA->m_nodes[link.nodeA].m_x-target).length();
+}
+
+static void testSoftLinkedWorld(btScalar metersPerUnit)
+{
+    btSoftBodyRigidBodyCollisionConfiguration configuration;btCollisionDispatcher dispatcher(&configuration);btDbvtBroadphase broadphase;
+    btDeformableMultiBodyConstraintSolver constraints;btDeformableBodySolver solver;
+    btDeformableMultiBodyDynamicsWorld world(&dispatcher,&broadphase,&constraints,&configuration,&solver);
+    world.setGpuXpbdTgsSolver(true,metersPerUnit,4,20,0);world.setGravity(btVector3(0,0,0));
+    const btScalar unit=btScalar(.001)/metersPerUnit;
+    // B sits above A with a 0.2 mm gap; every link has a nonzero, partly extrapolated offset.
+    btVector3 positionsA[]={btVector3(0,0,0),btVector3(unit,0,0),btVector3(0,unit,0),btVector3(0,0,unit)};
+    btVector3 positionsB[4];for(int i=0;i<4;++i) positionsB[i]=positionsA[i]+btVector3(0,0,btScalar(1.2)*unit);
+    btScalar masses[]={.001,.001,.001,.001};
+    btSoftBody a(&world.getWorldInfo(),4,positionsA,masses),b(&world.getWorldInfo(),4,positionsB,masses);
+    for(auto* soft:{&a,&b}) {soft->appendTetra(0,1,2,3);soft->initializeDmInverse();soft->m_cfg.collisions=0;world.addSoftBody(soft);}
+    a.setIgnoreCollisionCheck(&b,true);b.setIgnoreCollisionCheck(&a,true);
+    btDeformableLinearElasticityForce materialA(1.e5,1.e5,0,0),materialB(1.e5,1.e5,0,0);
+    world.addForce(&a,&materialA);world.addForce(&b,&materialB);
+    const std::vector<std::pair<int,int>> pairs={{0,0},{1,1},{2,2},{3,0}};
+    require(world.appendDeformableSoftLinks(&a,&a,pairs,7)==-1,"soft link rejects a single body");
+    require(world.appendDeformableSoftLinks(&a,&b,{{0,4}},7)==-1,"soft link rejects invalid node");
+    require(world.appendDeformableSoftLinks(&a,&b,pairs,7)==4&&world.getDeformableSoftLinks().size()==4,"soft links created");
+    for(const auto& link:world.getDeformableSoftLinks())
+    {
+        require(link.tetraB==0,"soft link embeds in the paired vertex's tetrahedron");
+        require(softLinkResidual(link)/unit<1.e-12&&link.offset.length()/unit<1.e-12,"soft link keeps its creation offset exactly");
+    }
+
+    // A nodal force on B alone must drag A rigidly while conserving the pair's momentum.
+    btAlignedObjectArray<int> selected;for(int i=0;i<4;++i) selected.push_back(i);
+    btDeformableNodalForce pull(&b,selected,btVector3(0,4*unit,0));world.addForce(&pull);
+    btScalar worst=0;
+    for(int step=0;step<20;++step)
+    {
+        require(world.stepSimulation(.001,0)==1&&!world.hasDeformableStepFailed(),"soft-linked step accepted");
+        if(world.hasDeformableStepFailed()) {std::fprintf(stderr,"soft link error: %s\n",world.getGpuXpbdTgsError().c_str());break;}
+        for(const auto& link:world.getDeformableSoftLinks()) worst=btMax(worst,softLinkResidual(link)/unit);
+        btVector3 momentum(0,0,0);for(int n=0;n<4;++n) momentum+=(a.m_nodes[n].m_v+b.m_nodes[n].m_v)*masses[n];
+        require((momentum/unit-btVector3(0,.004*(step+1),0)).length()<1.e-6,"soft links conserve coupled momentum");
+    }
+    std::printf("soft link residual under load (mm): %g\n",double(worst));
+    require(worst<1.e-5,"soft links hold as rigidly as rigid anchors");
+    btScalar slowest=SIMD_INFINITY;for(int n=0;n<4;++n) slowest=btMin(slowest,a.m_nodes[n].m_v.y());
+    require(slowest>0,"every node of the unloaded body follows the pull");
+    world.removeForce(&pull);
+
+    // A spinning pair: offsets must rotate with the bodies instead of resisting the rotation in world space.
+    // The spin axis is not principal, so the pair also precesses; B's orientation is measured from an edge frame.
+    const btVector3 centre=(positionsA[0]+positionsB[3])/2,omega(0,0,2);
+    for(int n=0;n<4;++n)
+    {
+        a.m_nodes[n].m_x=a.m_nodes[n].m_q=positionsA[n];b.m_nodes[n].m_x=b.m_nodes[n].m_q=positionsB[n];
+        a.m_nodes[n].m_v=omega.cross(positionsA[n]-centre);b.m_nodes[n].m_v=omega.cross(positionsB[n]-centre);
+    }
+    const auto frame=[](const btSoftBody& body)
+    {
+        const btVector3 u=(body.m_nodes[1].m_x-body.m_nodes[0].m_x).normalized();
+        const btVector3 w=u.cross(body.m_nodes[2].m_x-body.m_nodes[0].m_x).normalized();
+        const btVector3 v=w.cross(u);
+        return btMatrix3x3(u.x(),v.x(),w.x(),u.y(),v.y(),w.y(),u.z(),v.z(),w.z());
+    };
+    const btMatrix3x3 frameB=frame(b);
+    std::vector<btVector3> initial;for(const auto& link:world.getDeformableSoftLinks()) initial.push_back(a.m_nodes[link.nodeA].m_x-b.m_nodes[link.nodeB].m_x);
+    for(int step=0;step<250;++step) require(world.stepSimulation(.002,0)==1&&!world.hasDeformableStepFailed(),"spinning soft-linked step accepted");
+    const btMatrix3x3 rotation=frame(b)*frameB.transpose();
+    const btScalar angle=btAcos(btMin(btScalar(1),(rotation[0][0]+rotation[1][1]+rotation[2][2]-1)/2));
+    require(angle>btScalar(.5),"soft-linked pair rotates freely");
+    btScalar offsetError=0,strain=0;
+    for(size_t i=0;i<initial.size();++i)
+    {
+        const auto& link=world.getDeformableSoftLinks()[i];
+        offsetError=btMax(offsetError,(a.m_nodes[link.nodeA].m_x-b.m_nodes[link.nodeB].m_x-rotation*initial[i]).length()/unit);
+    }
+    const int edges[][2]={{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
+    for(const auto& e:edges)
+    {
+        strain=btMax(strain,btFabs((a.m_nodes[e[1]].m_x-a.m_nodes[e[0]].m_x).length()/(positionsA[e[1]]-positionsA[e[0]]).length()-1));
+        strain=btMax(strain,btFabs((b.m_nodes[e[1]].m_x-b.m_nodes[e[0]].m_x).length()/(positionsB[e[1]]-positionsB[e[0]]).length()-1));
+    }
+    std::printf("soft link offset error after %.3f rad (mm): %g, largest edge strain %g\n",double(angle),double(offsetError),double(strain));
+    // A world-fixed offset would be off by about 1 mm and would distort both bodies.
+    require(offsetError<.02&&strain<.01,"soft link offsets rotate with the bodies without distorting them");
+
+    require(world.removeDeformableSoftLinksByUserIndex(8)==0&&world.removeDeformableSoftLinksByUserIndex(7)==4,"soft links removed by user index");
+    require(world.stepSimulation(.001,0)==1&&!world.hasDeformableStepFailed(),"soft link removal while GPU state is cached");
+    require(world.appendDeformableSoftLinks(&b,&a,{{3,0}},9)==1,"reverse soft link created");
+    world.removeForce(&b,&materialB);world.removeSoftBody(&b);
+    require(world.getDeformableSoftLinks().empty(),"removing a soft body drops its links");
+    require(world.stepSimulation(.001,0)==1&&!world.hasDeformableStepFailed(),"remaining body steps after linked body removal");
+    world.removeForce(&a,&materialA);world.removeSoftBody(&a);
+}
+
 static void testKinematicJoint(btScalar metersPerUnit)
 {
     btSoftBodyRigidBodyCollisionConfiguration configuration;btCollisionDispatcher dispatcher(&configuration);btDbvtBroadphase broadphase;
@@ -723,6 +821,7 @@ int main()
     testRigidWorld(1);testRigidWorld(.001);
     testSolverSwitchAnchorFreezes();
     testAnchoredWorld(1);testAnchoredWorld(.001);
+    testSoftLinkedWorld(1);testSoftLinkedWorld(.001);
     testKinematicJoint(1);testKinematicJoint(.001);
 
     testRefinedBoundary();

@@ -69,6 +69,7 @@ SET(BulletSoftBody_HDRS
 	btDeformableMultiBodyConstraintSolver.h
 	btDeformableContactProjection.h
 	btDeformableMultiBodyDynamicsWorld.h
+	btDeformableSoftLink.h
 	btDeformableContactConstraint.h
 	btKrylovSolver.h
 	poly34.h

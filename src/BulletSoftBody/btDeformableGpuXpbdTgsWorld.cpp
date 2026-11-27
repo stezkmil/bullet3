@@ -296,6 +296,57 @@ bool btDeformableMultiBodyDynamicsWorld::setGpuXpbdTgsKinematicTargets(const std
     m_gpuXpbdTgsTargets=targets;return true;
 }
 
+int btDeformableMultiBodyDynamicsWorld::appendDeformableSoftLinks(btSoftBody* bodyA,btSoftBody* bodyB,
+    const std::vector<std::pair<int,int>>& nodePairs,int userIndex)
+{
+    if(!bodyA||!bodyB||bodyA==bodyB) {m_gpuXpbdTgsError="Soft links require two distinct soft bodies";return -1;}
+    for(const auto& pair:nodePairs)
+        if(pair.first<0||pair.first>=bodyA->m_nodes.size()||pair.second<0||pair.second>=bodyB->m_nodes.size())
+            {m_gpuXpbdTgsError="Invalid soft link node index";return -1;}
+    std::map<int,std::vector<int>> incident;
+    for(const auto& pair:nodePairs) incident.try_emplace(pair.second);
+    for(int t=0;t<bodyB->m_tetras.size();++t) for(int j=0;j<4;++j)
+    {
+        auto found=incident.find(int(bodyB->m_tetras[t].m_n[j]-&bodyB->m_nodes[0]));
+        if(found!=incident.end()) found->second.push_back(t);
+    }
+    for(const auto& pair:nodePairs)
+    {
+        const int a=pair.first,b=pair.second;
+        const btVector3 target=bodyA->m_nodes[a].m_x;
+        btDeformableSoftLink link={bodyA,a,bodyB,b,-1,{1,0,0,0},target-bodyB->m_nodes[b].m_x,userIndex};
+        btScalar bestInside=-SIMD_INFINITY;
+        // The most enclosing incident tetrahedron keeps the embedding closest to interpolation.
+        for(int t:incident[b])
+        {
+            const auto& tetra=bodyB->m_tetras[t];const btVector3 x0=tetra.m_n[0]->m_x;
+            const btVector3 e1=tetra.m_n[1]->m_x-x0,e2=tetra.m_n[2]->m_x-x0,e3=tetra.m_n[3]->m_x-x0;
+            const btMatrix3x3 edges(e1.x(),e2.x(),e3.x(),e1.y(),e2.y(),e3.y(),e1.z(),e2.z(),e3.z());
+            const btScalar det=edges.determinant();
+            if(!(btFabs(det)>btScalar(1.e-6)*e1.length()*e2.length()*e3.length())) continue;
+            const btVector3 local=edges.inverse()*(target-x0);
+            const btScalar weights[4]={1-local.x()-local.y()-local.z(),local.x(),local.y(),local.z()};
+            const btScalar inside=btMin(btMin(weights[0],weights[1]),btMin(weights[2],weights[3]));
+            // The GPU backend bounds weight magnitudes; farther points keep a world-space offset instead.
+            const btScalar largest=btMax(btMax(btFabs(weights[0]),btFabs(weights[1])),btMax(btFabs(weights[2]),btFabs(weights[3])));
+            if(inside<=bestInside||largest>32) continue;
+            bestInside=inside;link.tetraB=t;
+            btVector3 embedded(0,0,0);
+            for(int j=0;j<4;++j) {link.weightsB[j]=weights[j];embedded+=tetra.m_n[j]->m_x*weights[j];}
+            link.offset=target-embedded;
+        }
+        m_deformableSoftLinks.push_back(link);
+    }
+    return int(nodePairs.size());
+}
+
+int btDeformableMultiBodyDynamicsWorld::removeDeformableSoftLinksByUserIndex(int userIndex)
+{
+    auto& links=m_deformableSoftLinks;const auto size=links.size();
+    links.erase(std::remove_if(links.begin(),links.end(),[&](const btDeformableSoftLink& link){return link.userIndex==userIndex;}),links.end());
+    return int(size-links.size());
+}
+
 void btDeformableMultiBodyDynamicsWorld::clearGpuXpbdTgsKinematicTargets(btSoftBody* body)
 {
     auto& targets=m_gpuXpbdTgsTargets;
@@ -562,6 +613,28 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         if(found!=rigidIds.end()) {link.b.rigid=found->second;link.b.point=gpuVector(source.m_local,units);}
         else if(source.m_body->isStaticObject()) link.b.point=gpuVector(source.m_body->getWorldTransform()*source.m_local-cache.origin,units);
         else {fail("GPU XPBD anchor body is absent from the world");return;}
+        attachments.push_back(link);
+    }
+    for(const auto& source:m_deformableSoftLinks)
+    {
+        const auto foundA=std::find(bodies.begin(),bodies.end(),source.bodyA),foundB=std::find(bodies.begin(),bodies.end(),source.bodyB);
+        if(foundA==bodies.end()||foundB==bodies.end()) {fail("GPU XPBD soft link body is absent from the world");return;}
+        if(source.nodeA>=source.bodyA->m_nodes.size()||source.nodeB>=source.bodyB->m_nodes.size()) {fail("GPU XPBD soft link node is invalid");return;}
+        const int offsetA=offsets[foundA-bodies.begin()],offsetB=offsets[foundB-bodies.begin()];
+        btGpuXpbdAttachment link={};link.a.rigid=link.b.rigid=-1;
+        for(int j=0;j<4;++j) link.a.nodes[j]=link.b.nodes[j]=-1;
+        link.a.nodes[0]=offsetA+source.nodeA;link.a.weights[0]=1;
+        if(source.tetraB>=0)
+        {
+            if(source.tetraB>=source.bodyB->m_tetras.size()) {fail("GPU XPBD soft link tetrahedron is invalid");return;}
+            const auto& tetra=source.bodyB->m_tetras[source.tetraB];
+            for(int j=0;j<4;++j)
+            {
+                link.b.nodes[j]=offsetB+int(tetra.m_n[j]-&source.bodyB->m_nodes[0]);link.b.weights[j]=double(source.weightsB[j]);
+            }
+        }
+        else {link.b.nodes[0]=offsetB+source.nodeB;link.b.weights[0]=1;}
+        link.b.point=gpuVector(source.offset,units);
         attachments.push_back(link);
     }
     std::vector<btGpuXpbdTarget> targets;

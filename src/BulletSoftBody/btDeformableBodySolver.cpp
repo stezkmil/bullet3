@@ -72,7 +72,7 @@ void btDeformableBodySolver::solveDeformableConstraints(btScalar solverdt)
 			m_objective->addLagrangeMultiplier(m_dv, x);
 			m_objective->m_preconditioner->reinitialize(true);
 			// Contacts enlarge the coupled system; verify its physical residual before accepting the attachment velocity.
-			if (m_objective->m_projection.m_coupleDynamicAnchors)
+			if (m_objective->m_projection.m_coupleDynamicAnchors || m_objective->m_projection.m_hasSoftLinkRows)
 				m_cr.solveWithConvergencePolicy(*m_objective, x, rhs, false, false, true, m_maxExplicitLinearIterations, m_newtonTolerance);
 			else
 				m_cr.solveWithConvergencePolicy(*m_objective, x, rhs, false, false);
@@ -310,6 +310,15 @@ btScalar btDeformableBodySolver::implicitConstraintError(const TVStack& dv) cons
 	for (int c = 0; c < multipliers.size(); ++c)
 	{
 		const LagrangeMultiplier& lm = multipliers[c];
+		if (lm.m_softLink)
+		{
+			btVector3 value = -lm.m_softLinkTarget;
+			for (int n = 0; n < lm.m_num_nodes; ++n)
+				value += (m_backupVelocity[lm.m_indices[n]] + dv[lm.m_indices[n]]) * lm.m_weights[n];
+			if (!std::isfinite((double)value.length2())) return SIMD_INFINITY;
+			error = btMax(error, btMax(btFabs(value.x()), btMax(btFabs(value.y()), btFabs(value.z()))));
+			continue;
+		}
 		for (int d = 0; d < lm.m_num_constraints; ++d)
 		{
 			btScalar value = 0;

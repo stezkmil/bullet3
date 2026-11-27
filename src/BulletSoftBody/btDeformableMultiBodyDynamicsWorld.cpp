@@ -66,6 +66,7 @@ btDeformableMultiBodyDynamicsWorld::btDeformableMultiBodyDynamicsWorld(btDispatc
 	m_useProjection = false;
 	m_ccdIterations = 5;
 	m_solverDeformableBodyIslandCallback = new DeformableBodyInplaceSolverIslandCallback(constraintSolver, dispatcher);
+	if (m_deformableBodySolver) m_deformableBodySolver->m_objective->m_projection.m_softLinks = &m_deformableSoftLinks;
 }
 
 
@@ -124,6 +125,14 @@ void btDeformableMultiBodyDynamicsWorld::internalSingleStepSimulation(btScalar t
 {
 	if (m_gpuXpbdTgsEnabled) { gpuXpbdTgsSingleStepSimulation(timeStep); return; }
 	BT_PROFILE("internalSingleStepSimulation");
+	// A moving soft body wakes the soft bodies linked to it; the CPU solve skips inactive bodies.
+	for (size_t i = 0; i < m_deformableSoftLinks.size(); ++i)
+	{
+		btSoftBody* a = m_deformableSoftLinks[i].bodyA;
+		btSoftBody* b = m_deformableSoftLinks[i].bodyB;
+		if (a->isActive() && !b->isActive() && !b->isStaticObject()) b->activate();
+		if (b->isActive() && !a->isActive() && !a->isStaticObject()) a->activate();
+	}
 
 	if (0 != m_internalPreTickCallback)
 	{
@@ -397,10 +406,16 @@ void btDeformableMultiBodyDynamicsWorld::solveConstraints(btScalar timeStep)
 	// set up constraints among multibodies and between multibodies and deformable bodies
 	setupConstraints();
 
+	auto& projection = m_deformableBodySolver->m_objective->m_projection;
+	// Soft links enter the momentum solve as Lagrange rows. Projecting before the solve gives Newton a feasible start, so
+	// line search descends within the links; projecting after also covers projection mode and later contact passes.
+	projection.m_softLinkTimeStep = timeStep;
+	projection.m_softLinkImplicit = m_implicit;
+	const int softLinkProjectionIterations = 20;
+
 	// Dynamic anchors must share the damping response instead of prescribing
 	// their undamped elastic predictor as a fixed boundary velocity.
 	bool hasDynamicAnchors = false;
-	auto& projection = m_deformableBodySolver->m_objective->m_projection;
 	for (int i = 0; i < projection.m_nodeAnchorConstraints.size(); ++i)
 		hasDynamicAnchors |= projection.m_nodeAnchorConstraints[i].size() > 0;
 	if (hasDynamicAnchors && (m_implicit || !m_useProjection) && !m_deformableBodySolver->isReducedSolver())
@@ -416,6 +431,7 @@ void btDeformableMultiBodyDynamicsWorld::solveConstraints(btScalar timeStep)
 		}
 		projection.m_coupleDynamicAnchors = !m_implicit;
 		projection.m_deferDynamicAnchors = m_implicit;
+		projection.projectSoftLinks(timeStep, softLinkProjectionIterations);
 		if (m_useProjection)
 			m_deformableBodySolver->setProjection();
 		else
@@ -426,11 +442,13 @@ void btDeformableMultiBodyDynamicsWorld::solveConstraints(btScalar timeStep)
 		projection.m_coupleDynamicAnchors = false;
 		// Implicit elasticity uses a free Newton solve followed by a contact/anchor projection.
 		if (m_implicit) solveContactConstraints();
+		projection.projectSoftLinks(timeStep, softLinkProjectionIterations);
 		return;
 	}
 
 	// solve contact constraints
 	solveContactConstraints();
+	projection.projectSoftLinks(timeStep, softLinkProjectionIterations);
 
 	// set up the directions in which the velocity does not change in the momentum solve
 	if (m_useProjection)
@@ -446,6 +464,7 @@ void btDeformableMultiBodyDynamicsWorld::solveConstraints(btScalar timeStep)
 	// At this point, dv should be golden for nodes in contact
 	// proceed to solve deformable momentum equation
 	m_deformableBodySolver->solveDeformableConstraints(timeStep);
+	projection.projectSoftLinks(timeStep, softLinkProjectionIterations);
 }
 
 void btDeformableMultiBodyDynamicsWorld::setupConstraints()
@@ -825,6 +844,8 @@ void btDeformableMultiBodyDynamicsWorld::removeSoftBody(btSoftBody* body)
 	clearGpuXpbdTgsContacts();
 	clearGpuXpbdTgsKinematicTargets(body);
 	if(m_gpuXpbdTgsSettlingBody==body) setGpuXpbdTgsSettling(nullptr,0,0);
+	auto& links=m_deformableSoftLinks;
+	links.erase(std::remove_if(links.begin(),links.end(),[&](const btDeformableSoftLink& link){return link.bodyA==body||link.bodyB==body;}),links.end());
 	removeSoftBodyForce(body);
 	m_softBodies.remove(body);
 	btCollisionWorld::removeCollisionObject(body);
