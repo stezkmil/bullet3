@@ -1333,9 +1333,8 @@ __device__ void correctEndpoint(Endpoint e,Node* nodes,Rigid* bodies,V* accumula
         V dx=dv*dt;addPosition(nodes[n],dx);accumulated[n]=accumulated[n]+dx;
     }
 }
-extern "C" __global__ void solveAttachments(Node* nodes,Rigid* bodies,V* accumulated,const Attachment* attachments,int begin,int count,float dt)
+__device__ void solveAttachment(Node* nodes,Rigid* bodies,V* accumulated,Attachment a,float dt)
 {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;Attachment a=attachments[begin+i];
     auto pa=endpointPosition(a.a,nodes,bodies),pb=endpointPosition(a.b,nodes,bodies);
     V error=(pa.high-pb.high)+(pa.low-pb.low);
     V axis[3]={{1,0,0},{0,1,0},{0,0,1}},columns[3];float alpha=a.compliance/(dt*dt);
@@ -1343,6 +1342,122 @@ extern "C" __global__ void solveAttachments(Node* nodes,Rigid* bodies,V* accumul
     float det=dot(columns[0],cross(columns[1],columns[2]));if(det<=0) return;
     V impulse={-dot(error,cross(columns[1],columns[2]))/(det*dt),-dot(columns[0],cross(error,columns[2]))/(det*dt),-dot(columns[0],cross(columns[1],error))/(det*dt)};
     correctEndpoint(a.a,nodes,bodies,accumulated,impulse,dt);correctEndpoint(a.b,nodes,bodies,accumulated,impulse*-1,dt);
+}
+extern "C" __global__ void solveAttachments(Node* nodes,Rigid* bodies,V* accumulated,const Attachment* attachments,int begin,int count,float dt)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;solveAttachment(nodes,bodies,accumulated,attachments[begin+i],dt);
+}
+// All anchors on one rigid solved together: node i moves by c_i*(J_i y - e_i) and the rigid by y=(dx,dtheta),
+// with (I + M^-1 sum c_i J_i^T J_i) y = M^-1 sum c_i J_i^T e_i, c_i=1/(w_i+alpha_i), J_i y = dx + dtheta x r_i.
+struct AttachmentGroup { int begin,count,rigid,unused; };
+__device__ V inertiaTimes(Rigid r,V v)
+{
+    V l=rotate(qconj(r.q),v);
+    return rotate(r.q,V{r.invI.x>0?l.x/r.invI.x:0,r.invI.y>0?l.y/r.invI.y:0,r.invI.z>0?l.z/r.invI.z:0});
+}
+// The rigid is endpoint b; a is a node-weighted point.
+__device__ void anchorTerms(const Attachment& a,const Node* nodes,const Rigid* bodies,float dt,V& error,V& arm,float& c)
+{
+    auto pa=endpointPosition(a.a,nodes,bodies),pb=endpointPosition(a.b,nodes,bodies);
+    error=(pa.high-pb.high)+(pa.low-pb.low);arm=rotate(bodies[a.b.rigid].q,a.b.point);
+    float w=0;for(int j=0;j<4;++j) if(a.a.nodes[j]>=0) w+=nodes[a.a.nodes[j]].w*a.a.weights[j]*a.a.weights[j];
+    float d=w+a.compliance/(dt*dt);c=d>0?1.f/d:0;
+}
+extern "C" __global__ void solveRigidAnchorGroups(Node* nodes,Rigid* bodies,V* accumulated,const Attachment* anchors,const AttachmentGroup* groups,float dt)
+{
+    const AttachmentGroup g=groups[blockIdx.x];
+    // C, R=sum c r, Q=sum c(|r|^2 I - r r^T) (xx,yy,zz,xy,xz,yz), sum c e, sum c r x e.
+    double sum[16]={};
+    for(int i=threadIdx.x;i<g.count;i+=blockDim.x)
+    {
+        V e,r;float c;anchorTerms(anchors[g.begin+i],nodes,bodies,dt,e,r,c);
+        const double rr=double(dot(r,r));const V re=cross(r,e);
+        sum[0]+=c;sum[1]+=double(c)*r.x;sum[2]+=double(c)*r.y;sum[3]+=double(c)*r.z;
+        sum[4]+=c*(rr-double(r.x)*r.x);sum[5]+=c*(rr-double(r.y)*r.y);sum[6]+=c*(rr-double(r.z)*r.z);
+        sum[7]-=double(c)*r.x*r.y;sum[8]-=double(c)*r.x*r.z;sum[9]-=double(c)*r.y*r.z;
+        sum[10]+=double(c)*e.x;sum[11]+=double(c)*e.y;sum[12]+=double(c)*e.z;
+        sum[13]+=double(c)*re.x;sum[14]+=double(c)*re.y;sum[15]+=double(c)*re.z;
+    }
+    __shared__ double warpSums[32][16];__shared__ double solution[6];
+    for(int k=0;k<16;++k)
+    {
+        for(int offset=16;offset>0;offset/=2) sum[k]+=__shfl_down_sync(0xffffffffu,sum[k],offset);
+        if((threadIdx.x&31)==0) warpSums[threadIdx.x/32][k]=sum[k];
+    }
+    __syncthreads();
+    if(threadIdx.x==0)
+    {
+        for(int k=0;k<16;++k) {sum[k]=0;for(int warp=0;warp<int(blockDim.x+31)/32;++warp) sum[k]+=warpSums[warp][k];}
+        const Rigid body=bodies[g.rigid];
+        const double C=sum[0],R[3]={sum[1],sum[2],sum[3]};
+        const double Q[3][3]={{sum[4],sum[7],sum[8]},{sum[7],sum[5],sum[9]},{sum[8],sum[9],sum[6]}};
+        const double skew[3][3]={{0,-R[2],R[1]},{R[2],0,-R[0]},{-R[1],R[0],0}};
+        double S[6][6]={};
+        for(int i=0;i<3;++i) for(int j=0;j<3;++j)
+        {
+            S[i][j]=i==j?C:0;S[i][3+j]=-skew[i][j];S[3+i][j]=skew[i][j];S[3+i][3+j]=Q[i][j];
+        }
+        // M^-1 = diag(w I, world inverse inertia); a kinematic rigid (w==0) does not move.
+        double inverseInertiaMatrix[3][3]={};
+        if(body.w>0) for(int j=0;j<3;++j)
+        {
+            V column=inverseInertia(body,V{j==0?1.f:0.f,j==1?1.f:0.f,j==2?1.f:0.f});
+            inverseInertiaMatrix[0][j]=column.x;inverseInertiaMatrix[1][j]=column.y;inverseInertiaMatrix[2][j]=column.z;
+        }
+        const double w=body.w>0?body.w:0;
+        auto applyInverseMass=[&](const double* v,double* out)
+        {
+            for(int i=0;i<3;++i) out[i]=w*v[i];
+            for(int i=0;i<3;++i) out[3+i]=inverseInertiaMatrix[i][0]*v[3]+inverseInertiaMatrix[i][1]*v[4]+inverseInertiaMatrix[i][2]*v[5];
+        };
+        double A[6][7];
+        for(int j=0;j<6;++j)
+        {
+            double column[6],scaled[6];for(int i=0;i<6;++i) column[i]=S[i][j];
+            applyInverseMass(column,scaled);for(int i=0;i<6;++i) A[i][j]=(i==j?1:0)+scaled[i];
+        }
+        {
+            double b[6]={sum[10],sum[11],sum[12],sum[13],sum[14],sum[15]},rhs[6];applyInverseMass(b,rhs);
+            for(int i=0;i<6;++i) A[i][6]=rhs[i];
+        }
+        for(int k=0;k<6;++k)
+        {
+            int pivot=k;for(int i=k+1;i<6;++i) if(fabs(A[i][k])>fabs(A[pivot][k])) pivot=i;
+            if(pivot!=k) for(int j=0;j<7;++j) {double t=A[k][j];A[k][j]=A[pivot][j];A[pivot][j]=t;}
+            const double inv=A[k][k]!=0?1/A[k][k]:0;
+            for(int i=k+1;i<6;++i) {const double f=A[i][k]*inv;for(int j=k;j<7;++j) A[i][j]-=f*A[k][j];}
+        }
+        for(int k=5;k>=0;--k)
+        {
+            double v=A[k][6];for(int j=k+1;j<6;++j) v-=A[k][j]*solution[j];
+            solution[k]=A[k][k]!=0?v/A[k][k]:0;
+        }
+    }
+    __syncthreads();
+    const V dx={float(solution[0]),float(solution[1]),float(solution[2])},dtheta={float(solution[3]),float(solution[4]),float(solution[5])};
+    for(int i=threadIdx.x;i<g.count;i+=blockDim.x)
+    {
+        const Attachment a=anchors[g.begin+i];V e,r;float c;anchorTerms(a,nodes,bodies,dt,e,r,c);
+        const V impulse=((dx+cross(dtheta,r))-e)*(c/dt);
+        correctEndpoint(a.a,nodes,bodies,accumulated,impulse,dt);
+    }
+    __syncthreads();
+    if(threadIdx.x) return;
+    Rigid body=bodies[g.rigid];if(body.w==0) return;
+    const V L=angularMomentum(body)+inertiaTimes(body,dtheta)*(1/dt);
+    body.v=body.v+dx*(1/dt);compensatedAdd(body.p,body.pLow,dx);body.q=advance(body.q,dtheta);body.omega=inverseInertia(body,L);
+    bodies[g.rigid]=body;
+}
+// Anchors sharing a rigid body each get their own color; one block runs a run of small colors
+// so each color costs a barrier instead of a kernel launch. schedule holds (begin,count) per color.
+extern "C" __global__ void solveAttachmentColors(Node* nodes,Rigid* bodies,V* accumulated,const Attachment* attachments,const int2* schedule,int first,int end,float dt)
+{
+    for(int c=first;c<end;++c)
+    {
+        const int2 range=schedule[c];
+        for(int i=threadIdx.x;i<range.y;i+=blockDim.x) solveAttachment(nodes,bodies,accumulated,attachments[range.x+i],dt);
+        __syncthreads();
+    }
 }
 __device__ Rigid jointBody(const Rigid* bodies,int id)
 {

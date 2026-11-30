@@ -406,6 +406,67 @@ static void testAnchoredWorld(btScalar metersPerUnit)
     world.removeForce(&soft,&material);world.removeSoftBody(&soft);
 }
 
+// Many anchors on one rigid are solved as a block; under load they must hold like the colored sweep.
+static void testRigidAnchorGroup(btScalar metersPerUnit)
+{
+    btSoftBodyRigidBodyCollisionConfiguration configuration;btCollisionDispatcher dispatcher(&configuration);btDbvtBroadphase broadphase;
+    btDeformableMultiBodyConstraintSolver constraints;btDeformableBodySolver solver;
+    btDeformableMultiBodyDynamicsWorld world(&dispatcher,&broadphase,&constraints,&configuration,&solver);
+    world.setGpuXpbdTgsSolver(true,metersPerUnit,2,20,0);
+    const btScalar unit=btScalar(.001)/metersPerUnit;
+    world.setGravity(btVector3(0,-10,0)/metersPerUnit);
+    // One pinned tetrahedron per anchor, its free apex on a 4x4 grid with 2 mm spacing.
+    constexpr int side=4,anchorCount=side*side;
+    std::vector<btVector3> positions;std::vector<btScalar> masses;
+    for(int k=0;k<anchorCount;++k)
+    {
+        const btVector3 apex(btScalar(2*(k%side))*unit,0,btScalar(2*(k/side))*unit);
+        positions.push_back(apex+btVector3(-.5,1,-.5)*unit);positions.push_back(apex+btVector3(.5,1,-.5)*unit);
+        positions.push_back(apex+btVector3(0,1,.5)*unit);positions.push_back(apex);
+        for(int j=0;j<4;++j) masses.push_back(btScalar(.0001));
+    }
+    btSoftBody soft(&world.getWorldInfo(),int(positions.size()),positions.data(),masses.data());
+    for(int k=0;k<anchorCount;++k) soft.appendTetra(4*k,4*k+1,4*k+2,4*k+3);
+    soft.initializeDmInverse();soft.m_cfg.collisions=0;
+    for(int k=0;k<anchorCount;++k) for(int j=0;j<3;++j) soft.m_nodes[4*k+j].m_frozen=1;
+    world.addSoftBody(&soft);
+    btDeformableLinearElasticityForce material(btScalar(2.e4)*metersPerUnit,btScalar(2.e4)*metersPerUnit,0,0);world.addForce(&soft,&material);
+    // The centre of mass sits off the anchor centroid, so the load also tilts the links.
+    const btScalar mass=.05;btBoxShape shape(btVector3(4,.5,4)*unit);btVector3 inertia;shape.calculateLocalInertia(mass,inertia);
+    btRigidBody rigid(mass,nullptr,&shape,inertia);
+    rigid.setWorldTransform(btTransform(btQuaternion::getIdentity(),btVector3(4,-1,3)*unit));rigid.setActivationState(DISABLE_DEACTIVATION);
+    world.addRigidBody(&rigid);
+    soft.setIgnoreCollisionCheck(&rigid,true);rigid.setIgnoreCollisionCheck(&soft,true);
+    for(int k=0;k<anchorCount;++k) soft.appendDeformableAnchor(4*k+3,&rigid,k);
+    const btVector3 start=rigid.getWorldTransform().getOrigin();
+    const auto residual=[&]
+    {
+        btScalar worst=0;
+        for(int a=0;a<soft.m_deformableAnchors.size();++a)
+        {
+            const auto& anchor=soft.m_deformableAnchors[a];
+            worst=btMax(worst,(anchor.m_node->m_x-anchor.m_cti.m_colObj->getWorldTransform()*anchor.m_local).length()/unit);
+        }
+        return worst;
+    };
+    btScalar worst=0;
+    for(int step=1;step<=400;++step)
+    {
+        require(world.stepSimulation(.001,0)==1&&!world.hasDeformableStepFailed(),"rigid anchor group step accepted");
+        if(world.hasDeformableStepFailed()) {std::fprintf(stderr,"rigid anchor group error: %s\n",world.getGpuXpbdTgsError().c_str());break;}
+        worst=btMax(worst,residual());
+        if(step==50||step==200||step==400)
+        {
+            const btVector3 drop=(rigid.getWorldTransform().getOrigin()-start)/unit;
+            std::printf("rigid anchor group step %d: residual %g mm, offset (%.6f %.6f %.6f) mm, tilt %.6f rad, velocity %g mm/s\n",step,double(residual()),
+                double(drop.x()),double(drop.y()),double(drop.z()),double(rigid.getWorldTransform().getRotation().getAngle()),double(rigid.getLinearVelocity().length()/unit));
+        }
+    }
+    std::printf("rigid anchor group worst residual (mm): %g\n",double(worst));
+    require(worst<1.e-4,"grouped rigid anchors stay attached under load");
+    world.removeForce(&soft,&material);world.removeRigidBody(&rigid);world.removeSoftBody(&soft);
+}
+
 static btScalar softLinkResidual(const btDeformableSoftLink& link)
 {
     btVector3 target=link.offset;
@@ -822,6 +883,7 @@ int main()
     testSolverSwitchAnchorFreezes();
     testAnchoredWorld(1);testAnchoredWorld(.001);
     testSoftLinkedWorld(1);testSoftLinkedWorld(.001);
+    testRigidAnchorGroup(1);testRigidAnchorGroup(.001);
     testKinematicJoint(1);testKinematicJoint(.001);
 
     testRefinedBoundary();

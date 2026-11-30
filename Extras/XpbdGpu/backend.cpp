@@ -29,10 +29,18 @@ struct State
     std::vector<gpu::btGpuXpbdRigid> contactRigids;
     CUfunction predict=nullptr,solve=nullptr,settle=nullptr,damp=nullptr;
     bool hasMaterialDamping=false;
-    CUfunction predictRigids=nullptr,solveAttachments=nullptr,checkRigids=nullptr,bindRigids=nullptr,applyRigidContacts=nullptr;
+    CUfunction predictRigids=nullptr,solveAttachments=nullptr,solveAttachmentColors=nullptr,solveRigidAnchorGroups=nullptr,checkRigids=nullptr,bindRigids=nullptr,applyRigidContacts=nullptr;
     CUdeviceptr rigids=0,acceptedRigids=0,attachments=0,startRigids=0,rigidImpulse=0,rigidTorqueImpulse=0,rigidReferences=0;
     int rigidCount=0;
     std::vector<int> attachmentBatches;
+    // Sweep order (forward, then backward) as device (begin,count) pairs; host runs of small colors share one launch.
+    struct AttachmentRun { int first,end;bool packed; };
+    CUdeviceptr attachmentSchedule=0;std::vector<int> attachmentScheduleHost;std::vector<AttachmentRun> attachmentRuns;
+    size_t attachmentForwardRuns=0;
+    void clearAttachmentSchedule() { if(attachmentSchedule) cuMemFree(attachmentSchedule);attachmentSchedule=0;attachmentScheduleHost.clear();attachmentRuns.clear();attachmentForwardRuns=0; }
+    // Anchors on a heavily anchored rigid, solved as one block per rigid: (begin,count,rigid,0) per group.
+    CUdeviceptr rigidGroupAnchors=0,rigidGroups=0;std::vector<std::array<int,4>> rigidGroupsHost;
+    void clearRigidGroups() { for(auto p:{rigidGroupAnchors,rigidGroups}) if(p) cuMemFree(p);rigidGroupAnchors=rigidGroups=0;rigidGroupsHost.clear(); }
     CUfunction solveJoints=nullptr;
     CUdeviceptr joints=0;
     std::vector<int> jointBatches;
@@ -99,7 +107,7 @@ struct State
         clearSurface();
         if(joints) cuMemFree(joints);joints=0;jointBatches.clear();
         for(auto p:{rigids,acceptedRigids,attachments,startRigids,rigidImpulse,rigidTorqueImpulse,rigidReferences}) if(p) cuMemFree(p);
-        rigids=acceptedRigids=attachments=startRigids=rigidImpulse=rigidTorqueImpulse=rigidReferences=0;rigidCount=0;attachmentBatches.clear();
+        rigids=acceptedRigids=attachments=startRigids=rigidImpulse=rigidTorqueImpulse=rigidReferences=0;rigidCount=0;attachmentBatches.clear();clearAttachmentSchedule();clearRigidGroups();
         for(auto p:{copies,copyActive,fastTets,rotations,acceptedRotations}) if(p) cuMemFree(p);
         copies=copyActive=fastTets=rotations=acceptedRotations=0;copyLanes=0;fastBatches.clear();
         for(auto p:{nodes,tets,forces,failure,targets,driveStart,inverseMasses,accumulated,acceptedNodes,springs}) if(p) cuMemFree(p);
@@ -178,6 +186,8 @@ void* create()
            s->check(cuModuleGetFunction(&s->solve,s->module,"solveTets")) &&
            s->check(cuModuleGetFunction(&s->predictRigids,s->module,"predictRigids")) &&
            s->check(cuModuleGetFunction(&s->solveAttachments,s->module,"solveAttachments")) &&
+           s->check(cuModuleGetFunction(&s->solveAttachmentColors,s->module,"solveAttachmentColors")) &&
+           s->check(cuModuleGetFunction(&s->solveRigidAnchorGroups,s->module,"solveRigidAnchorGroups")) &&
            s->check(cuModuleGetFunction(&s->solveJoints,s->module,"solveJoints")) &&
            s->check(cuModuleGetFunction(&s->checkRigids,s->module,"checkRigids")) &&
            s->check(cuModuleGetFunction(&s->bindRigids,s->module,"bindRigids")) &&
@@ -662,7 +672,7 @@ int setRigids(void* value,int count,const gpu::btGpuXpbdRigid* bodies,bool updat
     s.clearSurface();for(auto p:{s.rigids,s.acceptedRigids,s.attachments,s.startRigids,s.rigidImpulse,s.rigidTorqueImpulse,s.rigidReferences}) if(p) cuMemFree(p);
     if(s.joints) cuMemFree(s.joints);s.joints=0;s.jointBatches.clear();
     s.startRigids=start;s.rigidImpulse=impulse;s.rigidTorqueImpulse=torque;s.rigidReferences=references;
-    s.rigids=next;s.acceptedRigids=accepted;s.rigidCount=count;s.attachments=0;s.attachmentBatches.clear();
+    s.rigids=next;s.acceptedRigids=accepted;s.rigidCount=count;s.attachments=0;s.attachmentBatches.clear();s.clearAttachmentSchedule();s.clearRigidGroups();
     void* args[]={&s.rigids,&s.startRigids,&s.rigidImpulse,&s.rigidTorqueImpulse,&s.rigidReferences};
     return s.launch(s.bindRigids,1,args)&&s.check(cuStreamSynchronize(s.stream));
 }
@@ -678,10 +688,10 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
 {
     auto& s=*static_cast<State*>(value);Current current(s);if(!current.valid) return 0;
     if(count<0||(count&&!input)) { s.error="Invalid attachment count";return 0; }
-    std::vector<std::vector<int>> colors,entityColors(size_t(s.count)+s.rigidCount);
+    std::vector<std::vector<int>> entitiesOf(count);
     for(int i=0;i<count;++i)
     {
-        const auto& a=input[i];std::vector<int> entities;
+        const auto& a=input[i];auto& entities=entitiesOf[i];
         if(!std::isfinite(a.compliance)||a.compliance<0) {s.error="Invalid attachment compliance";return 0;}
         for(const auto& e:{a.a,a.b})
         {
@@ -702,6 +712,44 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
         }
         std::sort(entities.begin(),entities.end());
         if(std::adjacent_find(entities.begin(),entities.end())!=entities.end()) {s.error="Attachment endpoints share a degree of freedom";return 0;}
+    }
+    // Anchors on one rigid conflict pairwise, so coloring serializes them; solve them as one block per rigid instead.
+    constexpr size_t rigidGroupMinimum=16;
+    const auto nodePoint=[](const gpu::btGpuXpbdEndpoint& e)
+    {
+        if(e.rigid>=0) return false;
+        for(int j=0;j<4;++j) if(e.nodes[j]>=0&&e.weights[j]!=0) return true;
+        return false;
+    };
+    std::map<int,std::vector<int>> rigidAnchors;
+    for(int i=0;i<count;++i)
+    {
+        const auto& a=input[i];
+        if(a.b.rigid>=0&&nodePoint(a.a)) rigidAnchors[a.b.rigid].push_back(i);
+        else if(a.a.rigid>=0&&nodePoint(a.b)) rigidAnchors[a.a.rigid].push_back(i);
+    }
+    std::vector<char> grouped(count,0),nodeUsed(size_t(s.count),0);
+    std::vector<gpu::btGpuXpbdAttachment> groupAnchors;std::vector<std::array<int,4>> groups;
+    for(const auto& [rigid,list]:rigidAnchors)
+    {
+        if(list.size()<rigidGroupMinimum) continue;
+        const int begin=int(groupAnchors.size());
+        for(int i:list)
+        {
+            // The block solve corrects every grouped node once; a node shared with another grouped anchor stays in the colored sweep.
+            bool shared=false;for(int entity:entitiesOf[i]) if(entity<s.count&&nodeUsed[entity]) shared=true;
+            if(shared) continue;
+            for(int entity:entitiesOf[i]) if(entity<s.count) nodeUsed[entity]=1;
+            auto anchor=input[i];if(anchor.a.rigid>=0) std::swap(anchor.a,anchor.b); // The kernel expects the rigid as endpoint b.
+            groupAnchors.push_back(anchor);grouped[i]=1;
+        }
+        if(int(groupAnchors.size())>begin) groups.push_back({begin,int(groupAnchors.size())-begin,rigid,0});
+    }
+    std::vector<std::vector<int>> colors,entityColors(size_t(s.count)+s.rigidCount);
+    for(int i=0;i<count;++i)
+    {
+        if(grouped[i]) continue;
+        const auto& entities=entitiesOf[i];
         std::vector<bool> used(colors.size(),false);for(int entity:entities) for(int c:entityColors[entity]) used[c]=true;
         int c=0;while(c<int(used.size())&&used[c]) ++c;if(c==int(colors.size())) colors.emplace_back();
         colors[c].push_back(i);for(int entity:entities) entityColors[entity].push_back(c);
@@ -709,10 +757,38 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
     std::vector<gpu::btGpuXpbdAttachment> ordered;std::vector<int> batches{0};
     for(const auto& color:colors) {for(int i:color) ordered.push_back(input[i]);batches.push_back(int(ordered.size()));}
     // Captured kernels retain pointers and batch bounds; values can change in place.
-    if(batches==s.attachmentBatches)
-        return ordered.empty()||s.check(cuMemcpyHtoD(s.attachments,ordered.data(),ordered.size()*sizeof(ordered[0])));
+    if(batches==s.attachmentBatches&&groups==s.rigidGroupsHost)
+        return (ordered.empty()||s.check(cuMemcpyHtoD(s.attachments,ordered.data(),ordered.size()*sizeof(ordered[0]))))&&
+            (groupAnchors.empty()||s.check(cuMemcpyHtoD(s.rigidGroupAnchors,groupAnchors.data(),groupAnchors.size()*sizeof(groupAnchors[0]))));
     CUdeviceptr next=0;if(!s.copy(next,ordered.data(),ordered.size()*sizeof(ordered[0]))) {if(next) cuMemFree(next);return 0;}
-    s.clearGraph();if(s.attachments) cuMemFree(s.attachments);s.attachments=next;s.attachmentBatches=std::move(batches);return 1;
+    CUdeviceptr nextGroupAnchors=0,nextGroups=0;
+    if(!s.copy(nextGroupAnchors,groupAnchors.data(),groupAnchors.size()*sizeof(groupAnchors[0]))||
+       !s.copy(nextGroups,groups.data(),groups.size()*sizeof(groups[0])))
+        {for(auto p:{next,nextGroupAnchors,nextGroups}) if(p) cuMemFree(p);return 0;}
+    // Large colors keep a full-grid launch; one 256-thread block covers anything smaller in a few passes.
+    constexpr int packedColorLimit=1024;
+    std::vector<int> schedule;std::vector<State::AttachmentRun> runs;size_t forwardRuns=0;
+    auto add=[&](int c)
+    {
+        const int begin=batches[c-1],count=batches[c]-begin,index=int(schedule.size()/2);
+        schedule.push_back(begin);schedule.push_back(count);
+        const bool packed=count<=packedColorLimit;
+        if(packed&&runs.size()>forwardRuns&&runs.back().packed&&runs.back().end==index) ++runs.back().end;
+        else runs.push_back({index,index+1,packed});
+    };
+    for(size_t c=1;c<batches.size();++c) add(int(c));
+    // The rigid block solve runs between the sweeps, so the backward sweep starts a new run.
+    forwardRuns=runs.size();
+    // A symmetric sweep avoids amplifying residuals between anchors sharing a rigid body.
+    for(int c=int(batches.size())-2;c>0;--c) add(c);
+    CUdeviceptr scheduleBuffer=0;
+    if(!schedule.empty()&&!s.copy(scheduleBuffer,schedule.data(),schedule.size()*sizeof(int)))
+        {for(auto p:{next,nextGroupAnchors,nextGroups}) if(p) cuMemFree(p);return 0;}
+    s.clearGraph();if(s.attachments) cuMemFree(s.attachments);s.attachments=next;s.attachmentBatches=std::move(batches);
+    s.clearAttachmentSchedule();s.attachmentSchedule=scheduleBuffer;s.attachmentScheduleHost=std::move(schedule);s.attachmentRuns=std::move(runs);
+    s.attachmentForwardRuns=forwardRuns;
+    s.clearRigidGroups();s.rigidGroupAnchors=nextGroupAnchors;s.rigidGroups=nextGroups;s.rigidGroupsHost=std::move(groups);
+    return 1;
 }
 int selfCollision(void* value,int count,const int* bodies)
 {
@@ -860,16 +936,23 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
             void* rigidApply[]={&s.rigids,&s.rigidCount,&dt,&velocityOnly};
             if(!s.launch(s.applyRigidContacts,s.rigidCount,rigidApply)) return 0;
         }
-        for(size_t c=1;c<s.attachmentBatches.size();++c)
+        for(size_t r=0;r<=s.attachmentRuns.size();++r)
         {
-            int begin=s.attachmentBatches[c-1],count=s.attachmentBatches[c]-begin;
-            void* args[]={&s.nodes,&s.rigids,&s.accumulated,&s.attachments,&begin,&count,&dt};
-            if(!s.launch(s.solveAttachments,count,args)) return 0;
-        }
-        // A symmetric sweep avoids amplifying residuals between anchors sharing a rigid body.
-        for(int c=int(s.attachmentBatches.size())-2;c>0;--c)
-        {
-            int begin=s.attachmentBatches[c-1],count=s.attachmentBatches[c]-begin;
+            if(r==s.attachmentForwardRuns&&!s.rigidGroupsHost.empty())
+            {
+                void* args[]={&s.nodes,&s.rigids,&s.accumulated,&s.rigidGroupAnchors,&s.rigidGroups,&dt};
+                if(!s.check(cuLaunchKernel(s.solveRigidAnchorGroups,unsigned(s.rigidGroupsHost.size()),1,1,256,1,1,0,s.stream,args,nullptr))) return 0;
+            }
+            if(r==s.attachmentRuns.size()) break;
+            const auto& run=s.attachmentRuns[r];
+            if(run.packed)
+            {
+                int first=run.first,end=run.end;
+                void* args[]={&s.nodes,&s.rigids,&s.accumulated,&s.attachments,&s.attachmentSchedule,&first,&end,&dt};
+                if(!s.check(cuLaunchKernel(s.solveAttachmentColors,1,1,1,256,1,1,0,s.stream,args,nullptr))) return 0;
+                continue;
+            }
+            int begin=s.attachmentScheduleHost[2*run.first],count=s.attachmentScheduleHost[2*run.first+1];
             void* args[]={&s.nodes,&s.rigids,&s.accumulated,&s.attachments,&begin,&count,&dt};
             if(!s.launch(s.solveAttachments,count,args)) return 0;
         }
