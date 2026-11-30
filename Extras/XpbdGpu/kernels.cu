@@ -1507,17 +1507,64 @@ extern "C" __global__ void finishContactImpulses(const Map* maps,const Tri* tris
 // Notification-only pairs share the response BVH, but never enter the constraint list.
 // The first triangle pair in mesh order wins, independently of CUDA scheduling.
 struct NotificationPair { int x,y,touching; };
+__device__ bool boxesOverlap(Box a,Box b)
+{
+    return !(a.high.x<b.low.x||a.low.x>b.high.x||a.high.y<b.low.y||a.low.y>b.high.y||a.high.z<b.low.z||a.low.z>b.high.z);
+}
+// Sign-aware integer atomics order IEEE floats when the slot starts at +inf (min) or -inf (max).
+__device__ void atomicMinFloat(float* a,float v)
+{
+    if(v>=0) atomicMin(reinterpret_cast<int*>(a),__float_as_int(v));else atomicMax(reinterpret_cast<unsigned*>(a),__float_as_uint(v));
+}
+__device__ void atomicMaxFloat(float* a,float v)
+{
+    if(v>=0) atomicMax(reinterpret_cast<int*>(a),__float_as_int(v));else atomicMin(reinterpret_cast<unsigned*>(a),__float_as_uint(v));
+}
+extern "C" __global__ void resetBodyBounds(Box* bounds,int count)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const float inf=__int_as_float(0x7f800000);bounds[i]={{inf,inf,inf},{-inf,-inf,-inf}};
+}
+// One block per (body, first, end) triangle chunk; bodies own contiguous triangle ranges.
+extern "C" __global__ void bodyBounds(const V* positions,const Tri* tris,const int* jobs,Box* bounds)
+{
+    __shared__ Box partial[128];
+    const int* job=jobs+size_t(blockIdx.x)*3;
+    const float inf=__int_as_float(0x7f800000);Box b={{inf,inf,inf},{-inf,-inf,-inf}};
+    for(int t=job[1]+threadIdx.x;t<job[2];t+=blockDim.x)
+        for(int k=0;k<3;++k) {V p=positions[tris[t].v[k]];b.low=minimum(b.low,p);b.high=maximum(b.high,p);}
+    partial[threadIdx.x]=b;__syncthreads();
+    for(int stride=blockDim.x/2;stride>0;stride/=2)
+    {
+        if(threadIdx.x<stride)
+        {
+            partial[threadIdx.x].low=minimum(partial[threadIdx.x].low,partial[threadIdx.x+stride].low);
+            partial[threadIdx.x].high=maximum(partial[threadIdx.x].high,partial[threadIdx.x+stride].high);
+        }
+        __syncthreads();
+    }
+    if(threadIdx.x) return;
+    Box* out=bounds+job[0];b=partial[0];
+    atomicMinFloat(&out->low.x,b.low.x);atomicMinFloat(&out->low.y,b.low.y);atomicMinFloat(&out->low.z,b.low.z);
+    atomicMaxFloat(&out->high.x,b.high.x);atomicMaxFloat(&out->high.y,b.high.y);atomicMaxFloat(&out->high.z,b.high.z);
+}
 extern "C" __global__ void reportNotifications(const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,const Box* boxes,
-    const NotificationPair* pairs,const int* jobs,unsigned long long* winners,ContactReport* output,int* outputCount,int capacity,int* failure)
+    const NotificationPair* pairs,const int* jobs,unsigned long long* winners,ContactReport* output,int* outputCount,int capacity,int* failure,
+    const Box* bodyBoxes,int bodyBoxCount)
 {
     const int* job=jobs+size_t(blockIdx.x)*3;
     int pair=job[0],source=job[1]+threadIdx.x;if(source>=job[2]) return;
     NotificationPair bodies=pairs[pair];
+    // A triangle outside the other body's bounds cannot touch it, so it can never win.
+    if(bodies.x>=bodyBoxCount||bodies.y>=bodyBoxCount) return;
+    const Box other=bodyBoxes[bodies.y];
+    if(!boxesOverlap(bodyBoxes[bodies.x],other)) return;
     if((bodies.touching&2)&&atomicAdd(winners+pair,0ULL)!=~0ULL) return;
     Tri ta=tris[source];if(maps[ta.v[0]].body!=bodies.x||(atomicAdd(winners+pair,0ULL)>>32)<static_cast<unsigned>(source)) return;
     V a[3]={positions[ta.v[0]],positions[ta.v[1]],positions[ta.v[2]]};
     V an=cross(a[1]-a[0],a[2]-a[0]);float a2=dot(an,an);if(a2<1.e-20f) return;an=an*rsqrtf(a2);
     Box bound={minimum(a[0],minimum(a[1],a[2])),maximum(a[0],maximum(a[1],a[2]))};
+    if(!boxesOverlap(bound,other)) return;
     int stack[64],top=0;stack[top++]=0;
     while(top&&((bodies.touching&2)?atomicAdd(winners+pair,0ULL)==~0ULL:(atomicAdd(winners+pair,0ULL)>>32)>=static_cast<unsigned>(source)))
     {

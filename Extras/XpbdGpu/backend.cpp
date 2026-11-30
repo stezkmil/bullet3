@@ -53,7 +53,8 @@ struct State
     CUdeviceptr remapOffsets=0,remapTets=0;
     std::vector<gpu::btGpuXpbdNode> restNodes;
     CUdeviceptr incident=0,vertexTriangles=0;
-    CUfunction reportContacts=nullptr,reportNotifications=nullptr,finishNotifications=nullptr;
+    CUfunction reportContacts=nullptr,reportNotifications=nullptr,finishNotifications=nullptr,resetBodyBounds=nullptr,bodyBounds=nullptr;
+    CUdeviceptr bodyBoundJobs=0,bodyBoxes=0;int bodyBoundJobCount=0,bodyBoxCount=0;
     CUfunction accumulateContactImpulses=nullptr,finishContactImpulses=nullptr;
     CUdeviceptr impulseKeys=0,impulseSums=0,impulseReports=0,impulseCount=0,impulseOverflow=0;
     bool impulseReporting=false;
@@ -121,8 +122,8 @@ struct State
         if(disabledPairs) cuMemFree(disabledPairs);disabledPairs=0;disabledPairCount=0;
         if(selfBodies) cuMemFree(selfBodies);selfBodies=0;selfBodyCount=0;
         if(incident) cuMemFree(incident);incident=0;
-        for(auto p:{vertexTriangles,reports,reportCount,notificationPairs,notificationWinners,notificationJobs}) if(p) cuMemFree(p);
-        vertexTriangles=reports=reportCount=notificationPairs=notificationWinners=notificationJobs=0;
+        for(auto p:{vertexTriangles,reports,reportCount,notificationPairs,notificationWinners,notificationJobs,bodyBoundJobs,bodyBoxes}) if(p) cuMemFree(p);
+        vertexTriangles=reports=reportCount=notificationPairs=notificationWinners=notificationJobs=bodyBoundJobs=bodyBoxes=0;bodyBoundJobCount=bodyBoxCount=0;
         notificationJobCapacity=0;notificationTriangleRanges.clear();
         notificationCapacity=lastReportCount=0;
         if(tetBodies) cuMemFree(tetBodies);tetBodies=0;
@@ -192,6 +193,8 @@ void* create()
            s->check(cuModuleGetFunction(&s->discoverContacts,s->module,"discoverContacts")) &&
            s->check(cuModuleGetFunction(&s->reportContacts,s->module,"reportContacts")) &&
            s->check(cuModuleGetFunction(&s->reportNotifications,s->module,"reportNotifications")) &&
+           s->check(cuModuleGetFunction(&s->resetBodyBounds,s->module,"resetBodyBounds")) &&
+           s->check(cuModuleGetFunction(&s->bodyBounds,s->module,"bodyBounds")) &&
            s->check(cuModuleGetFunction(&s->finishNotifications,s->module,"finishNotifications")) &&
            s->check(cuModuleGetFunction(&s->discoverTriangleContacts,s->module,"discoverTriangleContacts")) &&
            s->check(cuModuleGetFunction(&s->accumulateContactImpulses,s->module,"accumulateContactImpulses")) &&
@@ -1029,7 +1032,25 @@ int contacts(void* value,int pairCount,const gpu::btGpuXpbdNotificationPair* pai
        !discoverSurfaceContacts(s)) return 0;
     void* reportArgs[]={&s.positions,&s.maps,&s.triangles,&s.vertexTriangles,&s.contactCache,&s.contactCount,&s.reports,&s.reportCount,&s.contactCapacity,&s.failure};
     if(!s.launch(s.reportContacts,s.contactCapacity,reportArgs)) return 0;
-    void* notificationArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.notificationPairs,&s.notificationJobs,&s.notificationWinners,&s.reports,&s.reportCount,&s.contactCapacity,&s.failure};
+    if(!jobs.empty())
+    {
+        // Per-body bounds let the notification kernel skip pairs and triangles that cannot touch.
+        if(!s.bodyBoxes&&!s.notificationTriangleRanges.empty())
+        {
+            std::vector<std::array<int,3>> boundJobs;
+            for(const auto& [body,range]:s.notificationTriangleRanges)
+                for(int first=range.first;first<range.second;first+=1024) boundJobs.push_back({body,first,std::min(first+1024,range.second)});
+            const int boxCount=s.notificationTriangleRanges.rbegin()->first+1;
+            if(!s.copy(s.bodyBoundJobs,boundJobs.data(),boundJobs.size()*sizeof(boundJobs[0]))||
+               !s.check(cuMemAlloc(&s.bodyBoxes,size_t(boxCount)*6*sizeof(float)))) return 0;
+            s.bodyBoundJobCount=int(boundJobs.size());s.bodyBoxCount=boxCount;
+        }
+        void* resetArgs[]={&s.bodyBoxes,&s.bodyBoxCount};
+        void* boundArgs[]={&s.positions,&s.triangles,&s.bodyBoundJobs,&s.bodyBoxes};
+        if(!s.launch(s.resetBodyBounds,s.bodyBoxCount,resetArgs)||
+           (s.bodyBoundJobCount&&!s.check(cuLaunchKernel(s.bodyBounds,unsigned(s.bodyBoundJobCount),1,1,128,1,1,0,s.stream,boundArgs,nullptr)))) return 0;
+    }
+    void* notificationArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.notificationPairs,&s.notificationJobs,&s.notificationWinners,&s.reports,&s.reportCount,&s.contactCapacity,&s.failure,&s.bodyBoxes,&s.bodyBoxCount};
     if(!jobs.empty()&&!s.check(cuLaunchKernel(s.reportNotifications,static_cast<unsigned>(jobs.size()),1,1,128,1,1,0,s.stream,notificationArgs,nullptr))) return 0;
     void* finishArgs[]={&s.positions,&s.triangles,&s.notificationPairs,&pairCount,&s.notificationWinners,&s.reports,&s.reportCount,&s.contactCapacity,&s.failure};
     if(!s.launch(s.finishNotifications,pairCount,finishArgs)||!s.check(cuStreamSynchronize(s.stream))) return 0;
