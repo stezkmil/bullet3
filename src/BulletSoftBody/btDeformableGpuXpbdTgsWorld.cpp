@@ -31,6 +31,14 @@ btVector3 bulletVector(btGpuXpbdVec p, btScalar scale)
 {
     return btVector3(p.x,p.y,p.z)/scale;
 }
+// Bullet damping d scales velocity by (1-d)^dt, so d=1 stops a body within every step regardless of dt.
+// Cap the rate at a 1e-6 velocity reduction per step instead of an absolute rate, which short steps would barely feel.
+double gpuDampingRate(btScalar damping, btScalar timeStep)
+{
+    if(!(damping>0)) return 0;
+    const double perStep=-std::log(1.e-6)/double(timeStep);
+    return damping>=1?perStep:std::min(perStep,-std::log(1-double(damping)));
+}
 template<class T> void appendKey(std::vector<unsigned char>& key, const T& value)
 {
     const auto* bytes=reinterpret_cast<const unsigned char*>(&value);
@@ -513,10 +521,12 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
             if(body->m_nodes[n].m_im>0) minInverseMass=btMin(minInverseMass,body->m_nodes[n].m_im);
         // PhysX setMass raises the lightest nodal masses without renormalizing the total.
         const btScalar maxInverseMass=m_gpuXpbdTgsMaxMassRatio>0?minInverseMass*m_gpuXpbdTgsMaxMassRatio:SIMD_INFINITY;
+        // kDP in [0,1] follows btRigidBody's damping convention.
+        const double velocityDamping=gpuDampingRate(body->m_cfg.kDP,timeStep);
         for(int n=0;n<body->m_nodes.size();++n)
         {
             const auto& node=body->m_nodes[n];const btScalar inv=(node.m_frozen>0||body->isStaticObject())?0:btMin(node.m_im,maxInverseMass);
-            nodes.push_back({gpuVector(node.m_x-cache.origin,units),double(inv),gpuVector(inv>0?node.m_v:btVector3(0,0,0),units),double(material->m_damping_alpha)});
+            nodes.push_back({gpuVector(node.m_x-cache.origin,units),double(inv),gpuVector(inv>0?node.m_v:btVector3(0,0,0),units),double(material->m_damping_alpha+velocityDamping)});
             const auto gravity=inv>0?getGravity()*(body->m_gravityFactor/inv):btVector3(0,0,0);
             forces.push_back(gpuVector(external[n]+node.m_f+gravity,units));
         }
@@ -558,8 +568,8 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
             r.torque=gpuVector(rigid->getTotalTorque(),units*units);
         }
         else if(m_gpuXpbdTgsKinematicTimeRemaining<=0) r.linearVelocity=r.angularVelocity={0,0,0};
-        r.linearDamping=-std::log(btMax(btScalar(1.e-12),1-rigid->getLinearDamping()));
-        r.angularDamping=-std::log(btMax(btScalar(1.e-12),1-rigid->getAngularDamping()));
+        r.linearDamping=gpuDampingRate(rigid->getLinearDamping(),timeStep);
+        r.angularDamping=gpuDampingRate(rigid->getAngularDamping(),timeStep);
         rigidIds[rigid]=int(rigidBodies.size());rigidBodies.push_back(rigid);rigidStates.push_back(r);
         appendKey(key,rigid);appendKey(key,r.inverseMass);appendKey(key,r.inverseInertia);
     }
