@@ -615,6 +615,13 @@ extern "C" __global__ void bindRigids(Rigid* bodies,Rigid* start,V* impulses,V* 
 struct Map { int nodes[4];float weights[4];V offset;int body; };
 __device__ int rigidIndex(Map m) { return m.nodes[0]<-1?-2-m.nodes[0]:-1; }
 __device__ V rigidPosition(Map m) { Rigid r=activeRigids[rigidIndex(m)];return (r.p+rotate(r.q,m.offset))+r.pLow; }
+// Host-static bodies are uploaded as zero-mass, zero-velocity rigids; for contact discovery they stay
+// static surfaces, so their vertices are not queried and their faces still receive vertex contacts.
+__device__ bool movingRigid(Map m)
+{
+    if(rigidIndex(m)<0) return false;
+    Rigid r=activeRigids[rigidIndex(m)];return r.w>0||dot(r.v,r.v)>0||dot(r.omega,r.omega)>0;
+}
 __device__ V rigidDelta(Map m)
 {
     Rigid a=activeRigids[rigidIndex(m)],b=startRigids[rigidIndex(m)];
@@ -775,7 +782,7 @@ extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,co
 {
     int vertex=blockIdx.x*blockDim.x+threadIdx.x;if(vertex>=count) return;
     Map point=maps[vertex];V p=positions[vertex];
-    bool movingPoint=rigidIndex(point)>=0;for(int j=0;j<4;++j) movingPoint|=point.nodes[j]>=0;
+    bool movingPoint=movingRigid(point);for(int j=0;j<4;++j) movingPoint|=point.nodes[j]>=0;
     if(incident[vertex]&&!movingPoint) return;
     // Static vertices are queried too: narrow pegs must also collide against dynamic faces.
     int stack[64],top=0;stack[top++]=0;
@@ -794,7 +801,7 @@ extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,co
         // Triangle witnesses alone do not constrain every corner of a broad contact patch.
         if(incident[vertex])
         {
-            bool moving=rigidIndex(maps[t.v[0]])>=0;for(int k=0;k<3;++k) for(int j=0;j<4;++j) moving|=maps[t.v[k]].nodes[j]>=0;
+            bool moving=movingRigid(maps[t.v[0]]);for(int k=0;k<3;++k) for(int j=0;j<4;++j) moving|=maps[t.v[k]].nodes[j]>=0;
             if(moving) continue;
         }
         V a=positions[t.v[0]],b=positions[t.v[1]],c=positions[t.v[2]];
@@ -814,7 +821,7 @@ extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,co
         V bary=closestWeights(p,a,b,c);
         V delta=p-(a*bary.x+b*bary.y+c*bary.z);float d2=dot(delta,delta);if(d2>margin*margin) continue;
         float signedDistance=sqrtf(d2)*(dot(delta,normal)>=0?1.f:-1.f);
-        bool dynamic=rigidIndex(point)>=0||rigidIndex(maps[t.v[0]])>=0;
+        bool dynamic=movingRigid(point)||movingRigid(maps[t.v[0]]);
         for(int j=0;j<4;++j) if(point.nodes[j]>=0 && nodes[point.nodes[j]].w>0) dynamic=true;
         for(int k=0;k<3;++k) for(int j=0;j<4;++j) if(maps[t.v[k]].nodes[j]>=0 && nodes[maps[t.v[k]].nodes[j]].w>0) dynamic=true;
         if(!dynamic) continue;
@@ -1184,8 +1191,10 @@ extern "C" __global__ void countContacts(const Node* nodes,const V* accumulated,
         }
         if(C>=0&&!(c.state&2)&&c.impulse<=0) continue;
         if(c.state&1) cache[i].state|=2;
-        if(rigidIndex(c.simA)>=0) atomicAdd(rigidReferences+rigidIndex(c.simA),1);
-        if(rigidIndex(c.simB)>=0) atomicAdd(rigidReferences+rigidIndex(c.simB),1);
+        // Zero-mass rigids (kinematic, static) never move, so they need no reference counts or impulses;
+        // skipping them avoids atomic contention on large static bodies touched by many contacts.
+        if(rigidIndex(c.simA)>=0&&activeRigids[rigidIndex(c.simA)].w>0) atomicAdd(rigidReferences+rigidIndex(c.simA),1);
+        if(rigidIndex(c.simB)>=0&&activeRigids[rigidIndex(c.simB)].w>0) atomicAdd(rigidReferences+rigidIndex(c.simB),1);
         // PhysX bumpDbRefCountTet ignores barycentric contributions <= 1e-3.
         for(int j=0;j<used;++j) if(fabsf(weights[j])>1.e-3f && nodes[ids[j]].w>0) atomicAdd(references+ids[j],1);
     }
@@ -1240,7 +1249,7 @@ extern "C" __global__ void solveContacts(const Node* nodes,const V* accumulated,
             cache[i].tangentImpulse=target;
         }
         Map ends[2]={c.simA,c.simB};
-        for(int side=0;side<2;++side) if(rigidIndex(ends[side])>=0)
+        for(int side=0;side<2;++side) if(rigidIndex(ends[side])>=0&&activeRigids[rigidIndex(ends[side])].w>0)
         {
             int id=rigidIndex(ends[side]);V impulse=deltaImpulse*(side?-1.f:1.f);
             add(rigidImpulse+id,impulse);add(rigidTorqueImpulse+id,cross(rotate(activeRigids[id].q,ends[side].offset),impulse));

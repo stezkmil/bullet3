@@ -536,10 +536,12 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     std::map<const btRigidBody*,int> rigidIds;
     for(int i=0;i<m_collisionObjects.size();++i)
     {
-        auto* rigid=btRigidBody::upcast(m_collisionObjects[i]);if(!rigid||rigid->isStaticObject()) continue;
+        // Static rigids are uploaded as zero-velocity kinematic bodies, so a host move updates their
+        // transform each step instead of re-uploading the whole collision scene.
+        auto* rigid=btRigidBody::upcast(m_collisionObjects[i]);if(!rigid) continue;
         if(!cache.hasOrigin) {cache.origin=rigid->getWorldTransform().getOrigin();cache.hasOrigin=true;}
         btGpuXpbdRigid r={};auto transform=rigid->getCenterOfMassTransform();
-        const bool kinematic=rigid->isKinematicObject();
+        const bool kinematic=rigid->isStaticOrKinematicObject();
         if(kinematic)
         {
             transform.getOrigin()-=rigid->getLinearVelocity()*m_gpuXpbdTgsKinematicTimeRemaining;
@@ -651,7 +653,8 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     std::vector<double> friction;
     for(int i=0;i<m_collisionObjects.size();++i)
     {
-        const auto* object=m_collisionObjects[i];appendKey(key,object);if(object->isStaticObject()) appendTransform(key,object->getWorldTransform());
+        const auto* object=m_collisionObjects[i];appendKey(key,object);
+        if(object->isStaticObject()&&!btRigidBody::upcast(object)) appendTransform(key,object->getWorldTransform());
         const btScalar coefficient=object->getFriction();
         if(!std::isfinite(double(coefficient))||coefficient<0) { fail("GPU XPBD friction must be finite and nonnegative");return; }
         friction.push_back(double(coefficient));appendKey(key,friction.back());
@@ -709,7 +712,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
             }
             else cache.boundary(body,offsets[b],owners[b]);
         }
-        for(int i=0;i<m_collisionObjects.size();++i) if(m_collisionObjects[i]->isStaticObject()&&std::find(bodies.begin(),bodies.end(),m_collisionObjects[i])==bodies.end())
+        for(int i=0;i<m_collisionObjects.size();++i) if(m_collisionObjects[i]->isStaticObject()&&!btRigidBody::upcast(m_collisionObjects[i])&&std::find(bodies.begin(),bodies.end(),m_collisionObjects[i])==bodies.end())
             if(!cache.obstacle(m_collisionObjects[i]->getCollisionShape(),m_collisionObjects[i]->getWorldTransform(),units,i)) { fail(cache.error);return; }
         for(int r=0;r<int(rigidBodies.size());++r)
         {
@@ -884,7 +887,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     for(int r=0;r<int(rigidBodies.size());++r)
     {
         auto* rigid=rigidBodies[r];const auto& result=rigidStates[r];
-        if(rigid->isKinematicObject()) {updateSingleAabb(rigid);continue;}
+        if(rigid->isStaticOrKinematicObject()) {updateSingleAabb(rigid);continue;}
         btTransform transform(btQuaternion(result.orientation[0],result.orientation[1],result.orientation[2],result.orientation[3]),bulletVector(result.position,units)+cache.origin);
         rigid->setCenterOfMassTransform(transform);rigid->setInterpolationWorldTransform(transform);
         rigid->setLinearVelocity(bulletVector(result.linearVelocity,units));rigid->setAngularVelocity(bulletVector(result.angularVelocity,1));
