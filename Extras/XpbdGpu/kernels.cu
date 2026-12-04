@@ -663,12 +663,36 @@ extern "C" __global__ void skin(const Node* nodes,const Map* maps,V* positions,i
     for(int j=0;j<4;++j) if(m.nodes[j]>=0) p=p+nodePosition(nodes[m.nodes[j]])*m.weights[j];
     positions[i]=rigidIndex(m)>=0?rigidPosition(m):p;
 }
-extern "C" __global__ void refit(const V* positions,const Tri* tris,const Bvh* tree,const int* leaves,Box* boxes,int* ready,int count)
+// Speculative contacts: each surface vertex's predicted displacement during the next substep.
+// Contacts found along it keep their positive gap and stay inactive until it closes.
+extern "C" __global__ void speculate(const Node* nodes,const Map* maps,V* motion,int count,float dt,V gravity)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    Map m=maps[i];V v={0,0,0};bool dynamic=false;
+    if(rigidIndex(m)>=0) { v=rigidVelocity(m);dynamic=activeRigids[rigidIndex(m)].w>0; }
+    else for(int j=0;j<4;++j) if(m.nodes[j]>=0) { v=v+nodeVelocity(nodes[m.nodes[j]])*m.weights[j];dynamic|=nodes[m.nodes[j]].w>0; }
+    if(dynamic) v=v+gravity*dt;
+    motion[i]=v*dt;
+}
+__device__ float motionLength(V d) { return sqrtf(dot(d,d)); }
+__device__ float triangleMotion(const V* motion,Tri t)
+{
+    return fmaxf(motionLength(motion[t.v[0]]),fmaxf(motionLength(motion[t.v[1]]),motionLength(motion[t.v[2]])));
+}
+// Box of a moving point over the substep: its current and predicted positions.
+__device__ Box sweptPoint(V p,V d) { return {minimum(p,p+d),maximum(p,p+d)}; }
+__device__ Box merge(Box a,Box b) { return {minimum(a.low,b.low),maximum(a.high,b.high)}; }
+__device__ Box sweptTriangle(const V* positions,const V* motion,Tri t)
+{
+    return merge(sweptPoint(positions[t.v[0]],motion[t.v[0]]),
+        merge(sweptPoint(positions[t.v[1]],motion[t.v[1]]),sweptPoint(positions[t.v[2]],motion[t.v[2]])));
+}
+extern "C" __global__ void refit(const V* positions,const Tri* tris,const Bvh* tree,const int* leaves,Box* boxes,int* ready,int count,const V* motion)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
     int index=leaves[i];Tri t=tris[tree[index].triangle];
-    V a=positions[t.v[0]],b=positions[t.v[1]],c=positions[t.v[2]];
-    boxes[index]={minimum(a,minimum(b,c)),maximum(a,maximum(b,c))};
+    // Swept boxes: a triangle's box covers its path to the predicted end of the substep.
+    boxes[index]=sweptTriangle(positions,motion,t);
     __threadfence();
     int parent=tree[index].parent;
     while(parent>=0)
@@ -778,10 +802,12 @@ __device__ bool pairDisabled(int a,int b,const unsigned long long* pairs,int cou
 }
 extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const int* incident,
-    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount)
+    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion)
 {
     int vertex=blockIdx.x*blockDim.x+threadIdx.x;if(vertex>=count) return;
     Map point=maps[vertex];V p=positions[vertex];
+    // Boxes are already swept by the triangles' motion; the query sweeps the vertex along its own.
+    const Box query=sweptPoint(p,motion[vertex]);
     bool movingPoint=movingRigid(point);for(int j=0;j<4;++j) movingPoint|=point.nodes[j]>=0;
     if(incident[vertex]&&!movingPoint) return;
     // Static vertices are queried too: narrow pegs must also collide against dynamic faces.
@@ -789,8 +815,9 @@ extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,co
     while(top)
     {
         int index=stack[--top];Bvh node=tree[index];Box box=boxes[index];
-        if(pairDisabled(node.body,point.body,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount) || p.x<box.low.x-margin||p.y<box.low.y-margin||p.z<box.low.z-margin||
-           p.x>box.high.x+margin||p.y>box.high.y+margin||p.z>box.high.z+margin) continue;
+        if(pairDisabled(node.body,point.body,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount) ||
+           query.high.x<box.low.x-margin||query.high.y<box.low.y-margin||query.high.z<box.low.z-margin||
+           query.low.x>box.high.x+margin||query.low.y>box.high.y+margin||query.low.z>box.high.z+margin) continue;
         if(node.triangle<0)
         {
             if(top>61) { atomicExch(failure,2);return; }
@@ -819,7 +846,8 @@ extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,co
             if(w1<-1.e-6f||w2<-1.e-6f||w1+w2>1.f+1.e-6f) continue;
         }
         V bary=closestWeights(p,a,b,c);
-        V delta=p-(a*bary.x+b*bary.y+c*bary.z);float d2=dot(delta,delta);if(d2>margin*margin) continue;
+        V delta=p-(a*bary.x+b*bary.y+c*bary.z);float d2=dot(delta,delta);
+        const float reach=margin+motionLength(motion[vertex])+triangleMotion(motion,t);if(d2>reach*reach) continue;
         float signedDistance=sqrtf(d2)*(dot(delta,normal)>=0?1.f:-1.f);
         bool dynamic=movingRigid(point)||movingRigid(maps[t.v[0]]);
         for(int j=0;j<4;++j) if(point.nodes[j]>=0 && nodes[point.nodes[j]].w>0) dynamic=true;
@@ -925,14 +953,15 @@ __device__ float triangleSeparation(const V* a,const V* b,V an,V bn,float tolera
 }
 extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,
-    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount)
+    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion)
 {
     int indexA=blockIdx.x*blockDim.x+threadIdx.x;if(indexA>=count) return;
     Tri ta=tris[indexA];if(!movingTriangle(ta,maps,nodes)) return;
+    const float motionA=triangleMotion(motion,ta);
     V a[3]={positions[ta.v[0]],positions[ta.v[1]],positions[ta.v[2]]};
     V an=cross(a[1]-a[0],a[2]-a[0]);if(dot(an,an)<1.e-20f) return;
     an=an*rsqrtf(dot(an,an));
-    Box bound={minimum(a[0],minimum(a[1],a[2])),maximum(a[0],maximum(a[1],a[2]))};
+    Box bound=sweptTriangle(positions,motion,ta);
     int body=maps[ta.v[0]].body,stack[64],top=0;stack[top++]=0;
     Contact best[4];float distances[4]={margin,margin,margin,margin};int found=0;
     while(top)
@@ -957,8 +986,9 @@ extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map*
         V bn=cross(b[1]-b[0],b[2]-b[0]);float n2=dot(bn,bn);if(n2<1.e-20f) continue;
         if(!dynamicB&&dot((a[0]+a[1]+a[2])*(1.f/3.f)-b[0],bn)<0) continue;
         bn=bn*rsqrtf(n2);
-        float separation=triangleSeparation(a,b,an,bn,margin);
-        if(separation>=margin) continue;
+        const float reach=margin+motionA+triangleMotion(motion,tb);
+        float separation=triangleSeparation(a,b,an,bn,reach);
+        if(separation>=reach) continue;
         V wa=corner(0),wb=corner(0),normal=bn;
         int slot=found<4?found++:0;
         if(found==4) { for(int j=1;j<4;++j) if(distances[j]>distances[slot]) slot=j;if(separation>=distances[slot]) continue; }
@@ -1010,7 +1040,7 @@ extern "C" __global__ void discoverVolumeContacts(const Map* maps,const V* posit
 }
 // One warp per pair, preserving the cooperative layout of PhysX's GJK/EPA.
 extern "C" __global__ void refineTriangleContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
-    Contact* cache,const int* contactCount,int capacity,float margin,int* failure)
+    Contact* cache,const int* contactCount,int capacity,float margin,int* failure,const V* motion)
 {
     struct Scratch { physx::PxVec3 a[4],b[4];schlock::GjkCachedData cached;schlock::GjkOutput output;physx::squawk::EpaScratch epa; };
     __shared__ __align__(16) unsigned char storage[4*sizeof(Scratch)];
@@ -1020,6 +1050,7 @@ extern "C" __global__ void refineTriangleContacts(const Node* nodes,const Map* m
     {
         Contact c=cache[i];if(c.triangleA<0) continue;
         Tri ta=tris[c.triangleA],tb=tris[c.triangle];
+        const float reach=margin+triangleMotion(motion,ta)+triangleMotion(motion,tb);
         if(threadIdx.x<3)
         {
             V a=positions[ta.v[threadIdx.x]],b=positions[tb.v[threadIdx.x]];
@@ -1030,7 +1061,7 @@ extern "C" __global__ void refineTriangleContacts(const Node* nodes,const Map* m
         auto dir=(s.a[0]+s.a[1]+s.a[2]-s.b[0]-s.b[1]-s.b[2])*(1.f/3.f);
         if(dir.magnitudeSquared()==0) dir={1,0,0};
         const float ratio=1.f-.000225f;
-        auto result=physx::squawk::gjk(s.a,3,s.b,3,dir,margin,ratio,s.output,s.cached);
+        auto result=physx::squawk::gjk(s.a,3,s.b,3,dir,reach,ratio,s.output,s.cached);
         __syncwarp();
         if(result!=schlock::GjkResult::eDISTANT && (result!=schlock::GjkResult::eCLOSE||s.output.closestPointDir.dot(s.output.direction)<.999f))
         {
@@ -1039,7 +1070,7 @@ extern "C" __global__ void refineTriangleContacts(const Node* nodes,const Map* m
             if(s.output.degenerate)
             {
                 if(threadIdx.x==0) s.cached.size=0;__syncwarp();
-                physx::squawk::gjk(s.a,3,s.b,3,physx::PxVec3(0,1,0),margin,ratio,s.output,s.cached);
+                physx::squawk::gjk(s.a,3,s.b,3,physx::PxVec3(0,1,0),reach,ratio,s.output,s.cached);
                 __syncwarp();
                 result=physx::squawk::epa(s.epa,s.a,3,s.b,3,&s.cached,ratio,1.e-6f,s.output);
             }
@@ -1073,7 +1104,7 @@ extern "C" __global__ void refineTriangleContacts(const Node* nodes,const Map* m
         __syncwarp();
     }
 }
-extern "C" __global__ void completeTriangleContacts(const V* positions,const Tri* tris,Contact* cache,const int* contactCount,int capacity,float margin,int* failure)
+extern "C" __global__ void completeTriangleContacts(const V* positions,const Tri* tris,Contact* cache,const int* contactCount,int capacity,float margin,int* failure,const V* motion)
 {
     int count=min(*contactCount,capacity);
     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=blockDim.x*gridDim.x)
@@ -1089,7 +1120,8 @@ extern "C" __global__ void completeTriangleContacts(const V* positions,const Tri
         else
         {
             c.simA.offset=trianglePoint(a,c.baryA);c.simB.offset=trianglePoint(b,c.bary);c.state|=8;
-            if(d2>margin*margin) c.state|=4;
+            const float reach=margin+triangleMotion(motion,ta)+triangleMotion(motion,tb);
+            if(d2>reach*reach) c.state|=4;
         }
         cache[i]=c;
     }

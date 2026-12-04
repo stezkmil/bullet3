@@ -48,6 +48,10 @@ struct State
     CUdeviceptr copies=0,copyActive=0,fastTets=0,rotations=0,acceptedRotations=0;
     int copyLanes=0;
     std::vector<int> fastBatches;
+    CUfunction speculate=nullptr;
+    // Per surface vertex: its predicted displacement during one substep; sweeps its contact search.
+    CUdeviceptr motion=0;
+    float speculativeDt=0;gpu::btGpuXpbdVec speculativeGravity={0,0,0};
     CUfunction skin=nullptr,refit=nullptr,discoverContacts=nullptr,countContacts=nullptr,solveContacts=nullptr,applyContacts=nullptr,embed=nullptr;
     CUfunction startDrive=nullptr,drive=nullptr,releaseDrive=nullptr;
     CUfunction applyContactVelocities=nullptr;
@@ -138,8 +142,8 @@ struct State
         if(remapOffsets) cuMemFree(remapOffsets);remapOffsets=0;
         if(remapTets) cuMemFree(remapTets);remapTets=0;
         if(volumeBodies) cuMemFree(volumeBodies);volumeBodies=0;volumeCount=0;
-        for(auto p:{maps,positions,triangles,tree,leaves,boxes,ready,corrections,contactCache,contactCount,references}) if(p) cuMemFree(p);
-        contactCache=contactCount=references=0;
+        for(auto p:{maps,positions,triangles,tree,leaves,boxes,ready,corrections,contactCache,contactCount,references,motion}) if(p) cuMemFree(p);
+        contactCache=contactCount=references=motion=0;
         maps=positions=triangles=tree=leaves=boxes=ready=corrections=0;vertexCount=triangleCount=treeCount=0;
     }
     void clearGraph()
@@ -200,6 +204,7 @@ void* create()
            s->check(cuModuleGetFunction(&s->settle,s->module,"settle")) &&
            s->check(cuModuleGetFunction(&s->skin,s->module,"skin")) &&
            s->check(cuModuleGetFunction(&s->refit,s->module,"refit")) &&
+           s->check(cuModuleGetFunction(&s->speculate,s->module,"speculate")) &&
            s->check(cuModuleGetFunction(&s->discoverContacts,s->module,"discoverContacts")) &&
            s->check(cuModuleGetFunction(&s->reportContacts,s->module,"reportContacts")) &&
            s->check(cuModuleGetFunction(&s->reportNotifications,s->module,"reportNotifications")) &&
@@ -556,7 +561,8 @@ int surface(void* value,int vertexCount,const gpu::btGpuXpbdSurfaceVertex* verti
        !s.copy(s.leaves,leaves.data(),leaves.size()*sizeof(int))||!s.copy(s.boxes,boxes.data(),boxes.size()*sizeof(Box))||
        !s.copy(s.ready,ready.data(),ready.size()*sizeof(int))||!s.copy(s.corrections,corrections.data(),corrections.size()*sizeof(corrections[0])))
     { s.clearSurface();return 0; }
-    if(!s.check(cuMemAlloc(&s.contactCache,s.contactCapacity*176))||!s.check(cuMemAlloc(&s.contactCount,sizeof(int)))||!s.check(cuMemAlloc(&s.references,s.count*sizeof(int))))
+    if(!s.check(cuMemAlloc(&s.contactCache,s.contactCapacity*176))||!s.check(cuMemAlloc(&s.contactCount,sizeof(int)))||!s.check(cuMemAlloc(&s.references,s.count*sizeof(int)))||
+       !s.check(cuMemAlloc(&s.motion,size_t(vertexCount)*sizeof(gpu::btGpuXpbdVec))))
     { s.clearSurface();return 0; }
     s.notificationTriangleRanges=std::move(notificationTriangleRanges);
     s.vertexCount=vertexCount;s.triangleCount=triangleCount;s.treeCount=int(tree.size());s.margin=margin;s.clearance=clearance;return 1;
@@ -848,17 +854,19 @@ bool discoverSurfaceContacts(State& s)
 {
     if(!s.vertexCount) return true;
             if(!updateSurface(s)||!s.check(cuMemsetD32Async(s.ready,0,s.treeCount,s.stream))||!s.check(cuMemsetD32Async(s.contactCount,0,1,s.stream))) return 0;
-            void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.leaves,&s.boxes,&s.ready,&s.triangleCount};
+            void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&s.vertexCount,&s.speculativeDt,&s.speculativeGravity};
+            if(!s.launch(s.speculate,s.vertexCount,speculateArgs)) return 0;
+            void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.leaves,&s.boxes,&s.ready,&s.triangleCount,&s.motion};
             if(!s.launch(s.refit,s.triangleCount,refitArgs)) return 0;
-            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.vertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount};
+            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.vertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion};
             if(!s.launch(s.discoverContacts,s.vertexCount,contactArgs)) return 0;
-            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.triangleCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount};
+            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.triangleCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion};
             if(!s.launch(s.discoverTriangleContacts,s.triangleCount,triangleArgs)) return 0;
             void* volumeArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.incident,&s.volumeBodies,&s.volumeCount,&s.vertexCount,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount};
             if(!s.launch(s.discoverVolumeContacts,s.vertexCount*s.volumeCount,volumeArgs)) return 0;
-            void* refineArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure};
+            void* refineArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.motion};
             if(!s.check(cuLaunchKernel(s.refineTriangleContacts,1024,1,1,32,4,1,0,s.stream,refineArgs,nullptr))) return 0;
-            void* completeArgs[]={&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure};
+            void* completeArgs[]={&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.motion};
             if(!s.launch(s.completeTriangleContacts,16384,completeArgs)) return 0;
             int tetCount=s.batches.back();
             void* prepArgs[]={&s.nodes,&s.tets,&s.tetBodies,&tetCount,&s.remapOffsets,&s.remapTets,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.friction,&s.frictionCount};
@@ -1011,6 +1019,9 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
        !std::isfinite(config->settlingDamping)||config->settlingDamping<0||config->settlingBegin<0||config->settlingEnd<0||config->settlingEnd>s.count) { s.error="Invalid step configuration";return 0; }
     int failure=0;
     if(!s.check(cuMemcpyHtoD(s.failure,&failure,sizeof(failure)))) return 0;
+    // Captured by value in the graph, which is rebuilt whenever dt, substeps or gravity change.
+    s.speculativeDt=config->dt/config->substeps;
+    s.speculativeGravity=config->gravity;
     if(!s.graphExec || !sameStep(*config,s.graphConfig))
     {
         struct GraphProgress
