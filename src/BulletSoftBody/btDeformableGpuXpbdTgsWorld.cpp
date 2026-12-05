@@ -512,6 +512,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
                         double(spring.stiffness),double(spring.damping),double(spring.maxForce*units)});
                 }
             }
+            else if(force->getForceType()==BT_SHELL_FORCE) { fail("GPU XPBD does not support sheet metal shells; simulate them on the CPU");return; }
             else if(force->getForceType()!=BT_GRAVITY_FORCE) { fail("Unsupported GPU XPBD force type");return; }
         }
         if(!material||material->m_mu<=0||material->m_lambda<0) { fail("GPU XPBD requires a valid linear elastic material");return; }

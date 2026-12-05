@@ -1,6 +1,7 @@
 
 INCLUDE_DIRECTORIES(
 ${BULLET_PHYSICS_SOURCE_DIR}/src
+${BULLET_PHYSICS_SOURCE_DIR}/examples/ThirdPartyLibs
 
 )
 
@@ -26,6 +27,7 @@ SET(BulletSoftBody_SRCS
 	btDeformableContactConstraint.cpp
 	poly34.cpp
 	btDeformableMousePickingForce.cpp
+	btDeformableShellForce.cpp
 
 	BulletReducedDeformableBody/btReducedDeformableBody.cpp
 	BulletReducedDeformableBody/btReducedDeformableBodyHelpers.cpp
@@ -58,6 +60,8 @@ SET(BulletSoftBody_HDRS
 	btDeformableCorotatedForce.h
 	btDeformableNeoHookeanForce.h
 	btDeformableLinearElasticityForce.h
+	btDeformableShellForce.h
+	btSoftBodyShell.h
 	btDeformableLagrangianForce.h
 	btDeformableMousePickingForce.h
 	btPreconditioner.h

@@ -113,6 +113,8 @@ public:
 		if (m_implicit)
 		{
 			buildImplicitBlocks();
+			for (int f = 0; f < m_lf.size(); ++f)
+				m_lf[f]->prepareDirectSolve(m_dt);
 		}
 		else
 		{
@@ -316,6 +318,9 @@ public:
 		{
 			b[i] = applyInverseNodeBlock(i, x[i]);
 		}
+		if (m_implicit)
+			for (int f = 0; f < m_lf.size(); ++f)
+				m_lf[f]->applyDirectSolve(x, b);
 		int offset = m_inv_A.size();
 		for (int i = 0; i < m_inv_S.size(); ++i)
 		{

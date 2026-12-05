@@ -29,7 +29,8 @@ enum btDeformableLagrangianForceType
 	BT_NEOHOOKEAN_FORCE = 4,
 	BT_LINEAR_ELASTICITY_FORCE = 5,
 	BT_MOUSE_PICKING_FORCE = 6,
-	BT_NODAL_FORCE = 7
+	BT_NODAL_FORCE = 7,
+	BT_SHELL_FORCE = 8
 };
 
 static inline double randomDouble(double low, double high)
@@ -80,6 +81,11 @@ public:
 	// Direct differential calls outside this scope retain their uncached behavior.
 	virtual void prepareImplicitForceDifferential(btScalar dt) {}
 	virtual void finishImplicitForceDifferential() {}
+
+	// Optional exact solve with this force's implicit matrix M - dt*dF/dv - dt^2*dF/dx on the bodies it covers, used
+	// by the implicit preconditioner. applyDirectSolve overwrites b on those bodies' free nodes; false if it covers none.
+	virtual void prepareDirectSolve(btScalar dt) {}
+	virtual bool applyDirectSolve(const TVStack& x, TVStack& b) { return false; }
 
 	// add all forces that are explicit in explicit solve
 	virtual void addScaledExplicitForce(btScalar scale, TVStack& force) = 0;

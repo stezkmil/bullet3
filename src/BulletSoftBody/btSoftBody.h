@@ -78,6 +78,8 @@ struct btSoftBodyWorldInfo
 	}
 };
 
+struct btSoftBodyShell;
+
 ///The btSoftBody is an class to simulate cloth and volumetric soft bodies.
 ///There is two-way interaction between btSoftBody and btRigidBody/btCollisionObject.
 class btSoftBody : public btCollisionObject
@@ -895,6 +897,9 @@ public:
 	btAlignedObjectArray<btAlignedObjectArray<int>> m_nodeTetraMembership;
 	btAlignedObjectArray<TetraScratch> m_tetraScratches;
 	btAlignedObjectArray<TetraScratch> m_tetraScratchesTn;
+	// Optional thin-shell mechanics on a prism-layer tetra mesh; owned, used by btDeformableShellForce.
+	btSoftBodyShell* m_shell = 0;
+	void setShell(btSoftBodyShell* shell);
 	tAnchorArray m_anchors;  // Anchors
 	btAlignedObjectArray<DeformableNodeRigidAnchor> m_deformableAnchors;
 	tRContactArray m_rcontacts;  // Rigid contacts

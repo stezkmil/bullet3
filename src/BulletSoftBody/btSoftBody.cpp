@@ -22,6 +22,7 @@ This is a modified version of the Bullet Continuous Collision Detection and Phys
 #include "btSoftBodyInternals.h"
 #include "BulletSoftBody/btSoftBodySolvers.h"
 #include "btSoftBodyData.h"
+#include "btSoftBodyShell.h"
 #include "LinearMath/btSerializer.h"
 #include "LinearMath/btImplicitQRSVD.h"
 #include "LinearMath/btAlignedAllocator.h"
@@ -261,6 +262,7 @@ btSoftBody::~btSoftBody()
 {
 	//for now, delete the internal shape
 	delete m_collisionShape;
+	delete m_shell;
 	int i;
 
 	releaseClusters();
@@ -1296,6 +1298,17 @@ void btSoftBody::scale(const btVector3& scl)
 	updateBounds();
 	updateConstants();
 	initializeDmInverse();
+	if (m_shell)
+		m_shell->initializeRest(*this);
+}
+
+void btSoftBody::setShell(btSoftBodyShell* shell)
+{
+	if (m_shell != shell)
+		delete m_shell;
+	m_shell = shell;
+	if (m_shell)
+		m_shell->initializeRest(*this);
 }
 
 //

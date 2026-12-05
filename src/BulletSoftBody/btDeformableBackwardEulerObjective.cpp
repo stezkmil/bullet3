@@ -354,6 +354,7 @@ bool btDeformableBackwardEulerObjective::setupTranslationCorrection()
 	// permits three shared A*Z products, rather than three per eligible body.
 	for (int f = 0; f < m_lf.size(); ++f)
 		if (m_lf[f]->getForceType() != BT_LINEAR_ELASTICITY_FORCE &&
+			m_lf[f]->getForceType() != BT_SHELL_FORCE &&
 			m_lf[f]->getForceType() != BT_GRAVITY_FORCE &&
 			m_lf[f]->getForceType() != BT_NODAL_FORCE) return false;
 	btAlignedObjectArray<int> constrained;
