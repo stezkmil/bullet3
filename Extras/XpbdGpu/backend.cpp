@@ -11,11 +11,37 @@
 #include <vector>
 #include <array>
 #include <map>
+#include <cstdarg>
+#include <cstdio>
+#include <limits>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace
 {
+// Temporary penetration diagnostics: host mirror of the kernels' Contact and small helpers.
+struct DiagnosticContact { int vertex,triangle;gpu::btGpuXpbdVec bary,normal;int triangleA;gpu::btGpuXpbdVec baryA;gpu::btGpuXpbdSurfaceVertex simA,simB;float bias;int prepared;float impulse;int state;gpu::btGpuXpbdVec tangentImpulse;float friction; };
+static_assert(sizeof(DiagnosticContact)==176,"Diagnostic contact mirror");
+gpu::btGpuXpbdVec diagnosticSub(gpu::btGpuXpbdVec a,gpu::btGpuXpbdVec b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
+float diagnosticDot(gpu::btGpuXpbdVec a,gpu::btGpuXpbdVec b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
+float diagnosticLength(gpu::btGpuXpbdVec a) { return std::sqrt(diagnosticDot(a,a)); }
+std::string diagnosticFormat(const char* format,...)
+{
+    char buffer[1024];va_list args;va_start(args,format);std::vsnprintf(buffer,sizeof(buffer),format,args);va_end(args);return buffer;
+}
+// Experimental contact stage tuning, read once per backend instance.
+float environmentValue(const char* name,float fallback,float minimum,float maximum)
+{
+    const char* value=std::getenv(name);if(!value) return fallback;
+    char* end=nullptr;const float parsed=std::strtof(value,&end);
+    return end!=value&&std::isfinite(parsed)?std::clamp(parsed,minimum,maximum):fallback;
+}
 struct State
 {
+    // BT_GPU_XPBD_CONTACT_PASSES repeats the position contact solve per iteration; BT_GPU_XPBD_CONTACT_RELAXATION scales its impulses.
+    int contactPasses=int(environmentValue("BT_GPU_XPBD_CONTACT_PASSES",1,1,32));
+    float contactRelaxation=environmentValue("BT_GPU_XPBD_CONTACT_RELAXATION",1,.1f,4);
     CUcontext context=nullptr;
     CUmodule module=nullptr;
     CUstream stream=nullptr;
@@ -98,6 +124,20 @@ struct State
     int count=0;
     int vertexCount=0,triangleCount=0,treeCount=0;
     float margin=0,clearance=0;
+    // Temporary penetration diagnostics, returned by btGpuXpbdTgsTakeDiagnostics.
+    bool diagnosticsEnabled=false;long long diagnosticStep=0;bool diagnosticReused=false;
+    CUfunction diagnoseSeparations=nullptr,traceContacts=nullptr;
+    // Per-increment contact penetration after each solve stage: (sum, min, count) per slot.
+    static constexpr int diagnosticTraceIncrements=64,diagnosticTraceStages=5;
+    CUdeviceptr diagnosticTrace=0;bool graphDiagnostics=false;
+    std::string diagnostics,takenDiagnostics;
+    std::vector<int> diagnosticVertexBodies;std::vector<gpu::btGpuXpbdSurfaceTriangle> diagnosticTriangles;
+    std::vector<gpu::btGpuXpbdVec> diagnosticStartPositions;
+    // Per surface vertex its mapping; per node the rigid it is attached to, -2 for a soft link, -1 for none.
+    std::vector<gpu::btGpuXpbdSurfaceVertex> diagnosticMaps;std::vector<int> diagnosticAttachedTo;
+    // Accumulated displacements in the last increment: at its start and after forces, material and contacts.
+    static constexpr int diagnosticSnapshotStages=4;
+    CUdeviceptr diagnosticSnapshots=0;int diagnosticSnapshotCount=0;
     std::vector<int> batches;
     std::string error;
     bool check(CUresult result)
@@ -114,7 +154,8 @@ struct State
         rigids=acceptedRigids=attachments=startRigids=rigidImpulse=rigidTorqueImpulse=rigidReferences=0;rigidCount=0;attachmentBatches.clear();clearAttachmentSchedule();clearRigidGroups();
         for(auto p:{copies,copyActive,fastTets,rotations,acceptedRotations}) if(p) cuMemFree(p);
         copies=copyActive=fastTets=rotations=acceptedRotations=0;copyLanes=0;fastBatches.clear();
-        for(auto p:{nodes,tets,forces,failure,targets,driveStart,inverseMasses,accumulated,acceptedNodes,springs}) if(p) cuMemFree(p);
+        for(auto p:{nodes,tets,forces,failure,targets,driveStart,inverseMasses,accumulated,acceptedNodes,springs,diagnosticTrace,diagnosticSnapshots}) if(p) cuMemFree(p);
+        diagnosticTrace=diagnosticSnapshots=0;diagnosticSnapshotCount=0;diagnosticAttachedTo.clear();
         springs=0;springCount=0;
         acceptedNodes=0;
         accumulated=0;
@@ -125,6 +166,7 @@ struct State
     void clearSurface()
     {
         contactsReady=false;contactNodes.clear();contactRigids.clear();
+        diagnosticVertexBodies.clear();diagnosticTriangles.clear();diagnosticStartPositions.clear();diagnosticMaps.clear();
         clearGraph();
         for(auto p:{impulseKeys,impulseSums,impulseReports,impulseCount,impulseOverflow}) if(p) cuMemFree(p);
         impulseKeys=impulseSums=impulseReports=impulseCount=impulseOverflow=0;
@@ -205,6 +247,8 @@ void* create()
            s->check(cuModuleGetFunction(&s->skin,s->module,"skin")) &&
            s->check(cuModuleGetFunction(&s->refit,s->module,"refit")) &&
            s->check(cuModuleGetFunction(&s->speculate,s->module,"speculate")) &&
+           s->check(cuModuleGetFunction(&s->diagnoseSeparations,s->module,"diagnoseSeparations")) &&
+           s->check(cuModuleGetFunction(&s->traceContacts,s->module,"traceContacts")) &&
            s->check(cuModuleGetFunction(&s->discoverContacts,s->module,"discoverContacts")) &&
            s->check(cuModuleGetFunction(&s->reportContacts,s->module,"reportContacts")) &&
            s->check(cuModuleGetFunction(&s->reportNotifications,s->module,"reportNotifications")) &&
@@ -322,6 +366,19 @@ int updateNodes(void* value,int count,const gpu::btGpuXpbdNode* nodes)
         for(int i=0;i<count;++i)
             if(!sameVector(nodes[i].position,s.contactNodes[i].position)||!sameVector(nodes[i].positionResidual,s.contactNodes[i].positionResidual)||nodes[i].inverseMass!=s.contactNodes[i].inverseMass)
                 {s.contactsReady=false;break;}
+    // Diagnostics: reuse ignores velocities, so contacts may have been swept with outdated motion.
+    if(s.contactsReady&&s.diagnosticsEnabled)
+    {
+        float worst=0;int worstNode=-1;
+        for(int i=0;i<count;++i)
+        {
+            const float change=diagnosticLength(diagnosticSub(nodes[i].velocity,s.contactNodes[i].velocity));
+            if(change>worst) {worst=change;worstNode=i;}
+        }
+        if(worst*s.speculativeDt>.1f*s.margin)
+            s.diagnostics+=diagnosticFormat("GPU_PENETRATION stale reused contacts: node %d velocity changed by %.4g mm/s after the contact query (%.4f mm per substep, margin %.4f mm)\n",
+                worstNode,worst,worst*s.speculativeDt,s.margin);
+    }
     return s.check(cuMemcpyHtoD(s.nodes,nodes,size_t(count)*sizeof(*nodes))) &&
         s.check(cuMemcpyHtoD(s.inverseMasses,masses.data(),masses.size()*sizeof(float)));
 }
@@ -565,6 +622,8 @@ int surface(void* value,int vertexCount,const gpu::btGpuXpbdSurfaceVertex* verti
        !s.check(cuMemAlloc(&s.motion,size_t(vertexCount)*sizeof(gpu::btGpuXpbdVec))))
     { s.clearSurface();return 0; }
     s.notificationTriangleRanges=std::move(notificationTriangleRanges);
+    s.diagnosticVertexBodies.resize(vertexCount);for(int i=0;i<vertexCount;++i) s.diagnosticVertexBodies[i]=vertices[i].body;
+    s.diagnosticTriangles.assign(triangles,triangles+triangleCount);s.diagnosticMaps.assign(vertices,vertices+vertexCount);
     s.vertexCount=vertexCount;s.triangleCount=triangleCount;s.treeCount=int(tree.size());s.margin=margin;s.clearance=clearance;return 1;
 }
 int surfacePositions(void* value,int count,gpu::btGpuXpbdVec* positions)
@@ -665,6 +724,17 @@ int setRigids(void* value,int count,const gpu::btGpuXpbdRigid* bodies,bool updat
                 if(!sameVector(a.position,b.position)||!sameVector(a.positionResidual,b.positionResidual)||a.inverseMass!=b.inverseMass||
                    !std::equal(a.orientation,a.orientation+4,b.orientation)) {s.contactsReady=false;break;}
             }
+        // Diagnostics: reuse ignores velocities, so contacts may have been swept with outdated motion.
+        if(s.contactsReady&&s.diagnosticsEnabled)
+            for(int i=0;i<count;++i)
+            {
+                const auto& a=bodies[i];const auto& b=s.contactRigids[i];
+                const float linear=diagnosticLength(diagnosticSub(a.linearVelocity,b.linearVelocity));
+                const float angular=diagnosticLength(diagnosticSub(a.angularVelocity,b.angularVelocity));
+                if(linear*s.speculativeDt>.1f*s.margin||angular*s.speculativeDt>1.e-3f)
+                    s.diagnostics+=diagnosticFormat("GPU_PENETRATION stale reused contacts: rigid %d (inverseMass %.4g) velocity changed by %.4g mm/s, angular by %.4g rad/s after the contact query (%.4f mm, %.5f rad per substep, margin %.4f mm)\n",
+                        i,a.inverseMass,linear,angular,linear*s.speculativeDt,angular*s.speculativeDt,s.margin);
+            }
         return !count||s.check(cuMemcpyHtoD(s.rigids,bodies,size_t(count)*sizeof(*bodies)));
     }
     CUdeviceptr next=0,accepted=0,start=0,impulse=0,torque=0,references=0;
@@ -719,6 +789,10 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
         std::sort(entities.begin(),entities.end());
         if(std::adjacent_find(entities.begin(),entities.end())!=entities.end()) {s.error="Attachment endpoints share a degree of freedom";return 0;}
     }
+    s.diagnosticAttachedTo.assign(s.count,-1);
+    for(int i=0;i<count;++i)
+        for(auto [node,other]:{std::pair{input[i].a,input[i].b},std::pair{input[i].b,input[i].a}})
+            if(node.rigid<0) for(int j=0;j<4;++j) if(node.nodes[j]>=0&&node.weights[j]!=0) s.diagnosticAttachedTo[node.nodes[j]]=other.rigid>=0?other.rigid:-2;
     // Anchors on one rigid conflict pairwise, so coloring serializes them; solve them as one block per rigid instead.
     constexpr size_t rigidGroupMinimum=16;
     const auto nodePoint=[](const gpu::btGpuXpbdEndpoint& e)
@@ -873,6 +947,295 @@ bool discoverSurfaceContacts(State& s)
             if(!s.launch(s.prepareContacts,16384,prepArgs)) return 0;
     return true;
 }
+// ---- Temporary penetration diagnostics ----
+// Penetrations shallower than this (backend length unit, mm) are ignored.
+constexpr float diagnosticTolerance=.05f;
+// The end-of-step query searches this far (mm), so penetrations deeper than the solver margin are found too.
+float diagnosticSearchMargin(const State& s)
+{
+    float margin=10.f;
+    if(const char* value=std::getenv("BT_GPU_XPBD_DIAG_MARGIN_MM"))
+    {
+        char* end=nullptr;const float parsed=std::strtof(value,&end);
+        if(end!=value&&std::isfinite(parsed)&&parsed>0) margin=parsed;
+    }
+    return std::max(margin,s.margin);
+}
+struct DiagnosticFeature
+{
+    bool valid=false;int bodyA=-1,bodyB=-1;unsigned long long key=0,sourceKey=0;
+    std::array<int,3> source{{-1,-1,-1}},target{{-1,-1,-1}};
+    gpu::btGpuXpbdVec pointA{},pointB{};
+};
+// A cached contact's witness points at the given surface positions, as reportContacts measures them.
+DiagnosticFeature diagnosticFeature(const State& s,const DiagnosticContact& c,const std::vector<gpu::btGpuXpbdVec>& positions)
+{
+    DiagnosticFeature f;
+    const int vertices=int(s.diagnosticVertexBodies.size()),triangles=int(s.diagnosticTriangles.size());
+    if(c.triangle<0||c.triangle>=triangles||int(positions.size())!=vertices) return f;
+    auto weighted=[&](const gpu::btGpuXpbdSurfaceTriangle& t,gpu::btGpuXpbdVec w)
+    {
+        const auto &a=positions[t.vertices[0]],&b=positions[t.vertices[1]],&d=positions[t.vertices[2]];
+        return gpu::btGpuXpbdVec{a.x*w.x+b.x*w.y+d.x*w.z,a.y*w.x+b.y*w.y+d.y*w.z,a.z*w.x+b.z*w.y+d.z*w.z};
+    };
+    const auto& tb=s.diagnosticTriangles[c.triangle];
+    for(int j=0;j<3;++j) f.target[j]=tb.vertices[j];
+    f.pointB=weighted(tb,c.bary);f.bodyB=s.diagnosticVertexBodies[tb.vertices[0]];
+    if(c.triangleA>=0)
+    {
+        if(c.triangleA>=triangles) return f;
+        const auto& ta=s.diagnosticTriangles[c.triangleA];
+        for(int j=0;j<3;++j) f.source[j]=ta.vertices[j];
+        f.pointA=weighted(ta,c.baryA);f.bodyA=s.diagnosticVertexBodies[ta.vertices[0]];
+        f.sourceKey=(1ull<<63)|static_cast<unsigned int>(c.triangleA);
+    }
+    else
+    {
+        if(c.vertex<0||c.vertex>=vertices) return f;
+        f.source[0]=c.vertex;f.pointA=positions[c.vertex];f.bodyA=s.diagnosticVertexBodies[c.vertex];
+        f.sourceKey=static_cast<unsigned int>(c.vertex);
+    }
+    f.key=f.sourceKey^(static_cast<unsigned long long>(static_cast<unsigned int>(c.triangle))<<31);
+    f.valid=std::isfinite(diagnosticDot(f.pointA,f.pointA))&&std::isfinite(diagnosticDot(f.pointB,f.pointB))&&
+        std::isfinite(diagnosticDot(c.normal,c.normal))&&diagnosticDot(c.normal,c.normal)>.5f;
+    return f;
+}
+float diagnosticGap(const DiagnosticFeature& f,const DiagnosticContact& c) { return diagnosticDot(diagnosticSub(f.pointA,f.pointB),c.normal); }
+template<class Value> float diagnosticFeatureMax(const std::array<int,3>& ids,Value value)
+{
+    float result=0;for(int id:ids) if(id>=0) result=std::max(result,value(id));return result;
+}
+bool diagnosticDownloadContacts(State& s,std::vector<DiagnosticContact>& contacts,int& reported)
+{
+    reported=0;
+    if(!s.check(cuStreamSynchronize(s.stream))||!s.check(cuMemcpyDtoH(&reported,s.contactCount,sizeof(int)))) return false;
+    contacts.resize(size_t(std::clamp(reported,0,s.contactCapacity)));
+    return contacts.empty()||s.check(cuMemcpyDtoH(contacts.data(),s.contactCache,contacts.size()*sizeof(DiagnosticContact)));
+}
+bool diagnosticDownloadPositions(State& s,CUdeviceptr source,std::vector<gpu::btGpuXpbdVec>& out)
+{
+    out.resize(size_t(s.vertexCount));
+    return s.check(cuStreamSynchronize(s.stream))&&s.check(cuMemcpyDtoH(out.data(),source,out.size()*sizeof(gpu::btGpuXpbdVec)));
+}
+bool diagnosticInRange(const State& s,const DiagnosticContact& c)
+{
+    const int vertices=int(s.diagnosticMaps.size()),triangles=int(s.diagnosticTriangles.size());
+    return c.triangle>=0&&c.triangle<triangles&&c.triangleA<triangles&&(c.triangleA>=0||(c.vertex>=0&&c.vertex<vertices));
+}
+// Host copy of the kernels' contactSupport: soft nodes with signed weights; rigid ends have none.
+std::vector<std::pair<int,float>> diagnosticSupport(const State& s,const DiagnosticContact& c)
+{
+    std::vector<std::pair<int,float>> support;
+    auto add=[&](const gpu::btGpuXpbdSurfaceVertex& m,float factor)
+    {
+        for(int k=0;k<4;++k)
+        {
+            const int id=m.nodes[k];if(id<0) continue;
+            auto it=std::find_if(support.begin(),support.end(),[&](const auto& e){return e.first==id;});
+            if(it==support.end()) support.push_back({id,m.weights[k]*factor});else it->second+=m.weights[k]*factor;
+        }
+    };
+    if(c.prepared==1) {add(c.simA,1);add(c.simB,-1);return support;}
+    if(!diagnosticInRange(s,c)||s.diagnosticMaps.size()!=size_t(s.vertexCount)) return support;
+    auto vertex=[&](int v,float factor){if(v>=0&&v<s.vertexCount) add(s.diagnosticMaps[v],factor);};
+    if(c.triangleA>=0)
+    {
+        const auto& a=s.diagnosticTriangles[c.triangleA];
+        vertex(a.vertices[0],c.baryA.x);vertex(a.vertices[1],c.baryA.y);vertex(a.vertices[2],c.baryA.z);
+    }
+    else vertex(c.vertex,1);
+    const auto& b=s.diagnosticTriangles[c.triangle];
+    vertex(b.vertices[0],-c.bary.x);vertex(b.vertices[1],-c.bary.y);vertex(b.vertices[2],-c.bary.z);
+    return support;
+}
+std::string diagnosticContactName(const DiagnosticContact& c)
+{
+    return diagnosticFormat("%s %d/tri %d",c.triangleA>=0?"tri":"vertex",c.triangleA>=0?c.triangleA:c.vertex,c.triangle);
+}
+// For one unresolved contact: contacts sharing its nodes and their normals, attachments on its nodes,
+// and how forces, material and contacts changed its separation in the last increment.
+void diagnoseConflicts(State& s,const std::vector<DiagnosticContact>& solved,const std::vector<float>& solverGaps,int index,
+    const std::vector<gpu::btGpuXpbdVec>& snapshots)
+{
+    if(index<0||size_t(index)>=solved.size()) return;
+    const auto& c=solved[index];const auto support=diagnosticSupport(s,c);
+    if(support.empty()) return;
+    std::unordered_map<int,float> weightOf;for(auto [node,weight]:support) weightOf[node]=weight;
+    int attached=0;std::set<int> attachedTo;
+    for(auto [node,weight]:support)
+        if(node<int(s.diagnosticAttachedTo.size())&&s.diagnosticAttachedTo[node]!=-1) {++attached;attachedTo.insert(s.diagnosticAttachedTo[node]);}
+    std::string partners;for(int r:attachedTo) partners+=r>=0?diagnosticFormat(" r%d",r):std::string(" soft");
+    // Each stage's change of this contact's separation: the normal component of the weighted node displacement.
+    const int count=s.count;
+    auto stageChange=[&](int stage,int node){return diagnosticDot(c.normal,diagnosticSub(snapshots[size_t(stage+1)*count+node],snapshots[size_t(stage)*count+node]));};
+    float change[3]={0,0,0};
+    if(snapshots.size()==size_t(State::diagnosticSnapshotStages)*count)
+        for(auto [node,weight]:support) if(node<count) for(int stage=0;stage<3;++stage) change[stage]+=weight*stageChange(stage,node);
+    struct Sharing { float angle,shared;size_t index; };
+    std::vector<Sharing> sharing;int opposing=0,oblique=0;
+    for(size_t i=0;i<solved.size();++i)
+    {
+        const auto& o=solved[i];if(i==size_t(index)||(o.state&4)||(o.prepared!=1&&!diagnosticInRange(s,o))) continue;
+        float shared=0;for(auto [node,weight]:diagnosticSupport(s,o)) if(auto it=weightOf.find(node);it!=weightOf.end()) shared+=std::fabs(weight*it->second);
+        if(shared<=0) continue;
+        const float cosine=std::clamp(diagnosticDot(c.normal,o.normal)/std::max(1.e-20f,diagnosticLength(c.normal)*diagnosticLength(o.normal)),-1.f,1.f);
+        const float angle=std::acos(cosine)*57.29578f;
+        opposing+=angle>90;oblique+=angle>45&&angle<=90;sharing.push_back({angle,shared,i});
+    }
+    s.diagnostics+=diagnosticFormat("  CONFLICT %s: support nodes %zu (attached %d to%s), contacts sharing nodes %zu (normal angle >90deg %d, 45-90deg %d); "
+        "last increment change of its separation: forces %.4f material %.4f contacts %.4f\n",
+        diagnosticContactName(c).c_str(),support.size(),attached,partners.empty()?" none":partners.c_str(),sharing.size(),opposing,oblique,change[0],change[1],change[2]);
+    std::sort(sharing.begin(),sharing.end(),[](const auto& a,const auto& b){return a.angle>b.angle;});
+    for(size_t i=0;i<sharing.size()&&i<5;++i)
+    {
+        const auto& o=solved[sharing[i].index];
+        s.diagnostics+=diagnosticFormat("    SHARES %s angle=%.1f sharedWeight=%.3f solverGap=%.4f impulse=%.6g prepared=%d\n",
+            diagnosticContactName(o).c_str(),sharing[i].angle,sharing[i].shared,solverGaps[sharing[i].index],o.impulse,o.prepared);
+    }
+    if(snapshots.size()!=size_t(State::diagnosticSnapshotStages)*count) return;
+    // The support nodes whose material displacement reduced this contact's separation most.
+    std::vector<std::pair<float,int>> pushes;
+    for(auto [node,weight]:support) if(node<count) pushes.push_back({weight*stageChange(1,node),node});
+    std::sort(pushes.begin(),pushes.end());
+    for(size_t i=0;i<pushes.size()&&i<3;++i)
+    {
+        const int node=pushes[i].second;const float weight=weightOf[node];
+        const int to=node<int(s.diagnosticAttachedTo.size())?s.diagnosticAttachedTo[node]:-1;
+        s.diagnostics+=diagnosticFormat("    NODE %d weight=%.3f separation change: forces %.4f material %.4f contacts %.4f attached=%s\n",node,weight,
+            weight*stageChange(0,node),weight*stageChange(1,node),weight*stageChange(2,node),to==-1?"no":to==-2?"soft":diagnosticFormat("r%d",to).c_str());
+    }
+}
+struct DiagnosticPenetration { float gap;int bodyA,bodyB;std::string text;int contact=-1; };
+// Classifies each penetration at the end of a step: "unresolved" when its contact was in the solved set,
+// "missed" when no contact covered it, with the motion speculation predicted versus the motion that happened.
+void diagnoseStep(State& s,const gpu::btGpuXpbdStep& config)
+{
+    if(!s.vertexCount||int(s.diagnosticVertexBodies.size())!=s.vertexCount||int(s.diagnosticStartPositions.size())!=s.vertexCount) return;
+    std::vector<DiagnosticContact> solved,found;int solvedReported=0,foundReported=0;
+    std::vector<gpu::btGpuXpbdVec> motion,end;
+    // The cache still holds the last substep's contacts with their accumulated impulses.
+    if(!diagnosticDownloadContacts(s,solved,solvedReported)||!diagnosticDownloadPositions(s,s.motion,motion)) return;
+    if(!updateSurface(s)||!diagnosticDownloadPositions(s,s.positions,end)) return;
+    // The separation each solved contact has in the contact solve itself, before rediscovery overwrites the cache.
+    std::vector<float> solverGaps(solved.size(),std::numeric_limits<float>::quiet_NaN());
+    if(!solved.empty())
+    {
+        CUdeviceptr output=0;int count=int(solved.size());
+        if(s.check(cuMemAlloc(&output,solverGaps.size()*sizeof(float))))
+        {
+            void* args[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&count,&s.count,&s.rigidCount,&s.vertexCount,&s.triangleCount,&output};
+            if(s.launch(s.diagnoseSeparations,count,args)&&s.check(cuStreamSynchronize(s.stream)))
+                s.check(cuMemcpyDtoH(solverGaps.data(),output,solverGaps.size()*sizeof(float)));
+            cuMemFree(output);
+        }
+    }
+    const auto& start=s.diagnosticStartPositions;
+    auto predicted=[&](int v){return diagnosticLength(motion[v]);};
+    auto actual=[&](int v){return diagnosticLength(diagnosticSub(end[v],start[v]));};
+    std::unordered_set<unsigned long long> solvedKeys;std::set<std::pair<int,int>> solvedPairs;
+    std::set<std::pair<unsigned long long,int>> solvedSourceTargets;
+    int invalid=0,discarded=0,openAtStart=0,penetratingAtStart=0,solverSatisfied=0,preexistingMissed=0;
+    float maxPredicted=0;for(int v=0;v<s.vertexCount;++v) maxPredicted=std::max(maxPredicted,predicted(v));
+    std::vector<DiagnosticPenetration> unresolved,missed;
+    for(size_t index=0;index<solved.size();++index)
+    {
+        const auto& c=solved[index];const float solverGap=solverGaps[index];
+        // Out-of-range or nonfinite entries would be uninitialized contacts written by a kernel.
+        const auto f=diagnosticFeature(s,c,end);
+        if(!f.valid) {++invalid;continue;}
+        solvedKeys.insert(f.key);solvedPairs.insert(std::minmax(f.bodyA,f.bodyB));solvedSourceTargets.insert({f.sourceKey,f.bodyB});
+        if(c.state&4) {++discarded;continue;}
+        const float startGap=diagnosticGap(diagnosticFeature(s,c,start),c),gap=diagnosticGap(f,c);
+        if(startGap>=0) ++openAtStart;else if(startGap<-diagnosticTolerance) ++penetratingAtStart;
+        if(gap>=-diagnosticTolerance) continue;
+        // A solver gap at or above the clearance means the solve considers this contact satisfied.
+        if(solverGap-s.clearance>=0) ++solverSatisfied;
+        unresolved.push_back({gap,f.bodyA,f.bodyB,diagnosticFormat(
+            "bodies %d-%d %s %d/tri %d startGap=%.4f endGap=%.4f solverGap=%.4f impulse=%.6g prepared=%d state=%d friction=%.3g predictedSource=%.4f actualSource=%.4f predictedTarget=%.4f actualTarget=%.4f",
+            f.bodyA,f.bodyB,c.triangleA>=0?"tri":"vertex",c.triangleA>=0?c.triangleA:c.vertex,c.triangle,startGap,gap,solverGap,c.impulse,c.prepared,c.state,c.friction,
+            diagnosticFeatureMax(f.source,predicted),diagnosticFeatureMax(f.source,actual),diagnosticFeatureMax(f.target,predicted),diagnosticFeatureMax(f.target,actual)),int(index)});
+    }
+    // Rediscover at the final pose without sweeping, over a wider margin; the next step rediscovers anyway.
+    const float margin=s.margin,speculativeDt=s.speculativeDt,searchMargin=diagnosticSearchMargin(s);
+    s.margin=searchMargin;s.speculativeDt=0;
+    const bool queried=discoverSurfaceContacts(s)&&diagnosticDownloadContacts(s,found,foundReported);
+    s.margin=margin;s.speculativeDt=speculativeDt;
+    int queryFailure=0;
+    if(queried) s.check(cuMemcpyDtoH(&queryFailure,s.failure,sizeof(int)));
+    s.check(cuMemsetD32Async(s.failure,0,1,s.stream));s.check(cuStreamSynchronize(s.stream));
+    std::set<std::pair<int,int>> pairsWithoutContacts;
+    for(const auto& c:found)
+    {
+        if(c.state&4) continue;
+        const auto f=diagnosticFeature(s,c,end);if(!f.valid) continue;
+        const float gap=diagnosticGap(f,c);
+        if(gap>=-diagnosticTolerance||solvedKeys.count(f.key)) continue;
+        // Only a feature outside at the step start entered during the step; deeper ones are usually
+        // vertices lying behind a face within the search margin, not passing through it.
+        const float startGap=diagnosticGap(diagnosticFeature(s,c,start),c);
+        if(!(startGap>=-diagnosticTolerance)) {++preexistingMissed;continue;}
+        const auto pair=std::minmax(f.bodyA,f.bodyB);
+        const char* coverage=!solvedPairs.count(pair)?"pairHadNoContacts":solvedSourceTargets.count({f.sourceKey,f.bodyB})?"sourceHadOtherContactOnBody":"pairHadOtherContacts";
+        if(!solvedPairs.count(pair)) pairsWithoutContacts.insert(pair);
+        const float sourcePredicted=diagnosticFeatureMax(f.source,predicted),targetPredicted=diagnosticFeatureMax(f.target,predicted);
+        missed.push_back({gap,f.bodyA,f.bodyB,diagnosticFormat(
+            "bodies %d-%d %s %s %d/tri %d startGap=%.4f endGap=%.4f reach=%.4f predictedSource=%.4f actualSource=%.4f predictedTarget=%.4f actualTarget=%.4f",
+            f.bodyA,f.bodyB,coverage,c.triangleA>=0?"tri":"vertex",c.triangleA>=0?c.triangleA:c.vertex,c.triangle,startGap,gap,
+            margin+sourcePredicted+targetPredicted,sourcePredicted,diagnosticFeatureMax(f.source,actual),targetPredicted,diagnosticFeatureMax(f.target,actual))});
+    }
+    const bool notable=!unresolved.empty()||!missed.empty()||invalid||queryFailure||!queried;
+    if(!notable&&s.diagnosticStep%120) return;
+    s.diagnostics+=diagnosticFormat(
+        "GPU_PENETRATION step=%lld (lengths in mm) reused=%d dt=%.6g substeps=%d iterations=%d contactPasses=%d contactRelaxation=%.3g margin=%.4f clearance=%.4f speculativeDt=%.6g speculativeGravity=(%.4g %.4g %.4g) maxPredictedMotion=%.4f targets=%d springs=%d "
+        "solvedContacts=%d (capacity %d) invalid=%d discarded=%d openAtStart=%d penetratingAtStart=%d endQuery=%s contacts=%d searchMargin=%.2f failure=%d unresolved=%zu (solver considers %d satisfied) "
+        "missed=%zu (plus %d already behind a face at the start) pairsWithoutContacts=%zu\n",
+        s.diagnosticStep,int(s.diagnosticReused),config.dt,config.substeps,config.iterations,s.contactPasses,s.contactRelaxation,margin,s.clearance,speculativeDt,s.speculativeGravity.x,s.speculativeGravity.y,s.speculativeGravity.z,maxPredicted,
+        s.targetCount,s.springCount,solvedReported,s.contactCapacity,invalid,discarded,openAtStart,penetratingAtStart,queried?"ok":"failed",foundReported,searchMargin,queryFailure,
+        unresolved.size(),solverSatisfied,missed.size(),preexistingMissed,pairsWithoutContacts.size());
+    // Per iteration, the deepest contact separation and penetrating-contact count after each solve stage.
+    const int increments=std::min(config.substeps*config.iterations,int(State::diagnosticTraceIncrements));
+    std::vector<float> trace(size_t(3)*State::diagnosticTraceIncrements*State::diagnosticTraceStages);
+    if(s.diagnosticTrace&&s.check(cuMemcpyDtoH(trace.data(),s.diagnosticTrace,trace.size()*sizeof(float))))
+    {
+        static const char* stages[]={"forces","material","contacts","attachments","joints"};
+        for(int k=0;k<increments;++k)
+        {
+            std::string line=diagnosticFormat("  TRACE substep %d iteration %d:",k/config.iterations,k%config.iterations);
+            for(int stage=0;stage<State::diagnosticTraceStages;++stage)
+            {
+                const float* t=&trace[3*(size_t(k)*State::diagnosticTraceStages+stage)];
+                line+=t[2]>0?diagnosticFormat(" %s min=%.4f n=%d sum=%.3f;",stages[stage],t[1],int(t[2]),t[0]):diagnosticFormat(" %s none;",stages[stage]);
+            }
+            s.diagnostics+=line+"\n";
+        }
+    }
+    // Per body pair: how many penetrating features of each kind and the deepest one.
+    std::map<std::pair<int,int>,std::array<float,4>> pairs;
+    for(const auto* list:{&unresolved,&missed})
+        for(const auto& p:*list)
+        {
+            auto& entry=pairs.try_emplace(std::minmax(p.bodyA,p.bodyB),std::array<float,4>{0,0,0,0}).first->second;
+            const int kind=list==&unresolved?0:2;entry[kind]+=1;entry[kind+1]=std::min(entry[kind+1],p.gap);
+        }
+    int printed=0;
+    for(const auto& [pair,entry]:pairs)
+    {
+        if(++printed>12) {s.diagnostics+="  ... more pairs\n";break;}
+        s.diagnostics+=diagnosticFormat("  PAIR %d-%d unresolved=%d deepest=%.4f missed=%d deepest=%.4f\n",pair.first,pair.second,int(entry[0]),entry[1],int(entry[2]),entry[3]);
+    }
+    for(auto [list,label]:{std::pair{&unresolved,"UNRESOLVED"},std::pair{&missed,"MISSED"}})
+    {
+        std::sort(list->begin(),list->end(),[](const auto& a,const auto& b){return a.gap<b.gap;});
+        for(size_t i=0;i<list->size()&&i<6;++i) s.diagnostics+=diagnosticFormat("  %s %s\n",label,(*list)[i].text.c_str());
+    }
+    std::vector<gpu::btGpuXpbdVec> snapshots;
+    if(s.diagnosticSnapshots&&s.diagnosticSnapshotCount==s.count)
+    {
+        snapshots.resize(size_t(State::diagnosticSnapshotStages)*s.count);
+        if(!s.check(cuMemcpyDtoH(snapshots.data(),s.diagnosticSnapshots,snapshots.size()*sizeof(snapshots[0])))) snapshots.clear();
+    }
+    for(size_t i=0;i<unresolved.size()&&i<3;++i) diagnoseConflicts(s,solved,solverGaps,unresolved[i].contact,snapshots);
+}
 bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
 {
     if(s.impulseReporting)
@@ -885,6 +1248,21 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
     float externalDt=config->dt/config->substeps,dt=externalDt/config->iterations;auto gravity=config->gravity;
     float speed=config->settlingSpeed,damping=config->settlingDamping;
     int settlingBegin=config->settlingBegin,settlingEnd=config->settlingEnd?config->settlingEnd:s.count;
+    // Diagnostics: contact penetration after a stage (0 forces, 1 material, 2 contacts, 3 attachments, 4 joints).
+    auto trace=[&](int k,int stage)
+    {
+        if(!s.diagnosticsEnabled||!s.diagnosticTrace||!s.vertexCount||k>=State::diagnosticTraceIncrements) return true;
+        int slot=k*State::diagnosticTraceStages+stage,triangleCount=s.triangleCount;
+        void* args[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,
+            &s.count,&s.rigidCount,&s.vertexCount,&triangleCount,&s.clearance,&s.diagnosticTrace,&slot};
+        return s.launch(s.traceContacts,16384,args);
+    };
+    auto snapshot=[&](int k,int stage)
+    {
+        if(!s.diagnosticsEnabled||!s.diagnosticSnapshots||s.diagnosticSnapshotCount!=s.count||k!=config->substeps*config->iterations-1) return true;
+        const size_t bytes=size_t(s.count)*sizeof(gpu::btGpuXpbdVec);
+        return s.check(cuMemcpyDtoDAsync(s.diagnosticSnapshots+stage*bytes,s.accumulated,bytes,s.stream));
+    };
     for(int k=0;k<config->substeps*config->iterations;++k)
     {
         float forceDt=dt;
@@ -895,6 +1273,7 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
         {
             if(!discoverSurfaceContacts(s)) return false;
         }
+        if(!snapshot(k,0)) return 0;
         float fraction=float(k+1)/float(config->substeps*config->iterations);
         float increment=1.f/float(config->substeps*config->iterations);
         void* driveArgs[]={&s.nodes,&s.targets,&s.driveStart,&s.accumulated,&s.targetCount,&fraction,&increment};
@@ -920,6 +1299,7 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
         if(!s.launch(s.predict,s.count,predictArgs)) return 0;
         void* rigidArgs[]={&s.rigids,&s.rigidCount,&dt,&gravity};
         if(!s.launch(s.predictRigids,s.rigidCount,rigidArgs)) return 0;
+        if(!trace(k,0)||!snapshot(k,1)) return 0;
         if(fast&&!s.launch(s.initializeCopies,s.count*s.copyLanes,copyArgs)) return 0;
         for(size_t c=1;c<batches.size();++c)
         {
@@ -930,20 +1310,22 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
         }
         positions=1;
         if(fast&&!s.launch(s.averageCopies,s.count,averageArgs)) return 0;
-        if(s.vertexCount)
+        if(!trace(k,1)||!snapshot(k,2)) return 0;
+        for(int pass=0;pass<s.contactPasses&&s.vertexCount;++pass)
         {
             if(!s.check(cuMemsetD32Async(s.corrections,0,s.count*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))||!s.check(cuMemsetD32Async(s.references,0,s.count,s.stream))) return 0;
             if(!resetRigidCorrections(s)) return 0;
             int velocityOnly=0;
             void* countArgs[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.references,&s.clearance,&velocityOnly,&dt};
             if(!s.launch(s.countContacts,16384,countArgs)) return 0;
-            void* solveArgs[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.references,&s.corrections,&s.clearance,&velocityOnly,&dt};
+            void* solveArgs[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.references,&s.corrections,&s.clearance,&velocityOnly,&dt,&s.contactRelaxation};
             if(!s.launch(s.solveContacts,16384,solveArgs)) return 0;
             void* applyArgs[]={&s.nodes,&s.corrections,&s.accumulated,&s.count,&dt};
             if(!s.launch(s.applyContacts,s.count,applyArgs)) return 0;
             void* rigidApply[]={&s.rigids,&s.rigidCount,&dt,&velocityOnly};
             if(!s.launch(s.applyRigidContacts,s.rigidCount,rigidApply)) return 0;
         }
+        if(!trace(k,2)||!snapshot(k,3)) return 0;
         for(size_t r=0;r<=s.attachmentRuns.size();++r)
         {
             if(r==s.attachmentForwardRuns&&!s.rigidGroupsHost.empty())
@@ -964,12 +1346,14 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
             void* args[]={&s.nodes,&s.rigids,&s.accumulated,&s.attachments,&begin,&count,&dt};
             if(!s.launch(s.solveAttachments,count,args)) return 0;
         }
+        if(!trace(k,3)) return 0;
         for(size_t c=1;c<s.jointBatches.size();++c)
         {
             int begin=s.jointBatches[c-1],count=s.jointBatches[c]-begin;
             void* args[]={&s.rigids,&s.joints,&begin,&count,&dt};
             if(!s.launch(s.solveJoints,count,args)) return 0;
         }
+        if(!trace(k,4)) return 0;
         if((k+1)%config->iterations==0)
         {
             for(int v=0;v<config->velocityIterations && s.vertexCount;++v)
@@ -978,7 +1362,8 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
                 if(!resetRigidCorrections(s)) return 0;
                 int velocityOnly=1;
                 void* countArgs[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.references,&s.clearance,&velocityOnly,&dt};
-                void* solveArgs[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.references,&s.corrections,&s.clearance,&velocityOnly,&dt};
+                float relaxation=1;
+                void* solveArgs[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.references,&s.corrections,&s.clearance,&velocityOnly,&dt,&relaxation};
                 void* applyArgs[]={&s.nodes,&s.corrections,&s.count};
                 if(!s.launch(s.countContacts,16384,countArgs)||!s.launch(s.solveContacts,16384,solveArgs)||!s.launch(s.applyContactVelocities,s.count,applyArgs)) return 0;
                 void* rigidApply[]={&s.rigids,&s.rigidCount,&dt,&velocityOnly};
@@ -1022,6 +1407,23 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
     // Captured by value in the graph, which is rebuilt whenever dt, substeps or gravity change.
     s.speculativeDt=config->dt/config->substeps;
     s.speculativeGravity=config->gravity;
+    // Diagnostics: the stage trace kernels are part of the captured graph.
+    constexpr size_t traceFloats=size_t(3)*State::diagnosticTraceIncrements*State::diagnosticTraceStages;
+    if(s.diagnosticsEnabled&&!s.diagnosticTrace&&!s.check(cuMemAlloc(&s.diagnosticTrace,traceFloats*sizeof(float)))) return 0;
+    if(s.diagnosticsEnabled&&s.diagnosticSnapshotCount!=s.count)
+    {
+        if(s.diagnosticSnapshots) cuMemFree(s.diagnosticSnapshots);
+        s.diagnosticSnapshots=0;s.diagnosticSnapshotCount=0;s.clearGraph();
+        if(!s.check(cuMemAlloc(&s.diagnosticSnapshots,size_t(State::diagnosticSnapshotStages)*s.count*sizeof(gpu::btGpuXpbdVec)))) return 0;
+        s.diagnosticSnapshotCount=s.count;
+    }
+    if(s.graphDiagnostics!=s.diagnosticsEnabled) {s.clearGraph();s.graphDiagnostics=s.diagnosticsEnabled;}
+    if(s.diagnosticsEnabled)
+    {
+        std::vector<float> initial(traceFloats,0.f);
+        for(size_t i=1;i<traceFloats;i+=3) initial[i]=std::numeric_limits<float>::max();
+        if(!s.check(cuMemcpyHtoD(s.diagnosticTrace,initial.data(),traceFloats*sizeof(float)))) return 0;
+    }
     if(!s.graphExec || !sameStep(*config,s.graphConfig))
     {
         struct GraphProgress
@@ -1055,6 +1457,12 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
     if(rigidBytes&&!s.check(cuMemcpyDtoDAsync(s.startRigids,s.rigids,rigidBytes,s.stream))) return 0;
     // First-substep discovery is shared with the callback query, independent of graph topology.
     if(!reuse&&!discoverSurfaceContacts(s)) return 0;
+    // Diagnostics: the surface positions the first substep's contacts were discovered at.
+    if(s.diagnosticsEnabled)
+    {
+        ++s.diagnosticStep;s.diagnosticReused=reuse;
+        if(s.vertexCount&&!diagnosticDownloadPositions(s,s.positions,s.diagnosticStartPositions)) return 0;
+    }
     if(!s.check(cuGraphLaunch(s.graphExec,s.stream)) || !s.check(cuStreamSynchronize(s.stream))) return 0;
     if(!s.check(cuMemcpyDtoH(&failure,s.failure,sizeof(failure)))) return 0;
     if(failure)
@@ -1068,6 +1476,7 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
     }
     if(s.impulseReporting && (!s.check(cuMemcpyDtoH(&s.lastImpulseCount,s.impulseCount,sizeof(int)))||
         !s.check(cuMemcpyDtoH(&s.lastImpulseOverflow,s.impulseOverflow,sizeof(int))))) return 0;
+    if(s.diagnosticsEnabled) diagnoseStep(s,*config);
     return 1;
 }
 int download(void* value,int count,gpu::btGpuXpbdNode* nodes)
@@ -1200,4 +1609,14 @@ const gpu::btGpuXpbdTgsApi api={create,destroy,upload,forces,step,download,error
 const gpu::btGpuXpbdTgsApi* gpuApi()
 {
     return &api;
+}
+// Temporary penetration diagnostics, outside the versioned API: enables them for the following steps and returns
+// the text collected since the previous call. The text stays valid until the next call.
+extern "C" __declspec(dllexport) const char* btGpuXpbdTgsTakeDiagnostics(void* value,int enabled)
+{
+    if(!value) return "";
+    auto& s=*static_cast<State*>(value);
+    s.diagnosticsEnabled=enabled!=0;
+    s.takenDiagnostics=std::move(s.diagnostics);s.diagnostics.clear();
+    return s.takenDiagnostics.c_str();
 }

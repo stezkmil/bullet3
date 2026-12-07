@@ -963,7 +963,7 @@ extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map*
     an=an*rsqrtf(dot(an,an));
     Box bound=sweptTriangle(positions,motion,ta);
     int body=maps[ta.v[0]].body,stack[64],top=0;stack[top++]=0;
-    Contact best[4];float distances[4]={margin,margin,margin,margin};int found=0;
+    Contact best[4];float distances[4]={0,0,0,0};int found=0;
     while(top)
     {
         int index=stack[--top];Bvh node=tree[index];Box box=boxes[index];
@@ -990,8 +990,10 @@ extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map*
         float separation=triangleSeparation(a,b,an,bn,reach);
         if(separation>=reach) continue;
         V wa=corner(0),wb=corner(0),normal=bn;
-        int slot=found<4?found++:0;
-        if(found==4) { for(int j=1;j<4;++j) if(distances[j]>distances[slot]) slot=j;if(separation>=distances[slot]) continue; }
+        // Keep the four closest; replace the farthest only once all four slots hold candidates.
+        int slot;
+        if(found<4) slot=found++;
+        else { slot=0;for(int j=1;j<4;++j) if(distances[j]>distances[slot]) slot=j;if(separation>=distances[slot]) continue; }
         best[slot]={ta.v[0],node.triangle,wb,normal,indexA,wa};distances[slot]=separation;
     }
     for(int i=0;i<found;++i)
@@ -1232,7 +1234,7 @@ extern "C" __global__ void countContacts(const Node* nodes,const V* accumulated,
     }
 }
 extern "C" __global__ void solveContacts(const Node* nodes,const V* accumulated,const Map* maps,const Tri* tris,Contact* cache,
-    const int* contactCount,int capacity,const int* references,V* corrections,float clearance,int velocityOnly,float dt)
+    const int* contactCount,int capacity,const int* references,V* corrections,float clearance,int velocityOnly,float dt,float relaxation)
 {
     int count=min(*contactCount,capacity);
     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=blockDim.x*gridDim.x)
@@ -1254,7 +1256,7 @@ extern "C" __global__ void solveContacts(const Node* nodes,const V* accumulated,
         if(rigidIndex(c.simB)>=0) denominator+=rigidWeight(c.simB,c.normal)*rigidReferences[rigidIndex(c.simB)];
         if(denominator<1.e-15f) continue;
         float velocityError=velocityOnly?C:C/dt;
-        float impulse=fmaxf(-velocityError/denominator,-c.impulse);
+        float impulse=fmaxf(-relaxation*velocityError/denominator,-c.impulse);
         cache[i].impulse=c.impulse+impulse;
         V deltaImpulse=c.normal*impulse;
         if(c.friction>0)
@@ -1290,6 +1292,43 @@ extern "C" __global__ void solveContacts(const Node* nodes,const V* accumulated,
         // Refcount-inflated scatter divided by max(refcount,1) at application:
         // positive counts cancel, but an unreferenced node receives no impulse.
         for(int j=0;j<used;++j) if(references[ids[j]]>0) add(corrections+ids[j],correction*(weights[j]*nodes[ids[j]].w));
+    }
+}
+// Temporary penetration diagnostics: each cached contact's separation as the contact solve measures it.
+// Out-of-range entries give NaN instead of reading outside the buffers.
+__device__ bool diagnosticMapValid(Map m,int nodeCount,int rigidCount)
+{
+    if(rigidIndex(m)>=0) return rigidIndex(m)<rigidCount;
+    for(int j=0;j<4;++j) if(m.nodes[j]>=nodeCount||m.nodes[j]<-1) return false;
+    return true;
+}
+__device__ bool diagnosticContactValid(const Contact& c,int nodeCount,int rigidCount,int vertexCount,int triangleCount)
+{
+    return !(c.triangle<0||c.triangle>=triangleCount||c.triangleA>=triangleCount||(c.triangleA<0&&(c.vertex<0||c.vertex>=vertexCount))||
+       (c.prepared&&(!diagnosticMapValid(c.simA,nodeCount,rigidCount)||!diagnosticMapValid(c.simB,nodeCount,rigidCount))));
+}
+extern "C" __global__ void diagnoseSeparations(const Node* nodes,const V* accumulated,const Map* maps,const Tri* tris,const Contact* cache,
+    int count,int nodeCount,int rigidCount,int vertexCount,int triangleCount,float* output)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    Contact c=cache[i];
+    output[i]=diagnosticContactValid(c,nodeCount,rigidCount,vertexCount,triangleCount)?separation(c,nodes,accumulated,maps,tris):__int_as_float(0x7fffffff);
+}
+__device__ void diagnosticAtomicMin(float* address,float value)
+{
+    int* bits=reinterpret_cast<int*>(address);int old=*bits;
+    while(value<__int_as_float(old)) { int assumed=old;old=atomicCAS(bits,assumed,__float_as_int(value));if(old==assumed) break; }
+}
+// Penetration of all active contacts at one point of the solve: sum, minimum and count of negative separations.
+extern "C" __global__ void traceContacts(const Node* nodes,const V* accumulated,const Map* maps,const Tri* tris,const Contact* cache,const int* contactCount,int capacity,
+    int nodeCount,int rigidCount,int vertexCount,int triangleCount,float clearance,float* trace,int slot)
+{
+    int count=min(*contactCount,capacity);
+    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=blockDim.x*gridDim.x)
+    {
+        Contact c=cache[i];if((c.state&4)||!diagnosticContactValid(c,nodeCount,rigidCount,vertexCount,triangleCount)) continue;
+        float C=separation(c,nodes,accumulated,maps,tris)-clearance;if(!(C<0)) continue;
+        atomicAdd(trace+3*slot,C);diagnosticAtomicMin(trace+3*slot+1,C);atomicAdd(trace+3*slot+2,1.f);
     }
 }
 extern "C" __global__ void applyContactVelocities(Node* nodes,const V* corrections,int count)

@@ -23,6 +23,13 @@
 
 namespace
 {
+// Temporary penetration diagnostics helpers.
+void appendDiagnostic(std::string& out,const char* format,...)
+{
+    char buffer[1024];va_list args;va_start(args,format);std::vsnprintf(buffer,sizeof(buffer),format,args);va_end(args);out+=buffer;out+='\n';
+}
+double diagnosticLength(const btGpuXpbdVec& v) { return std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z); }
+btGpuXpbdVec diagnosticDifference(const btGpuXpbdVec& a,const btGpuXpbdVec& b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
 btGpuXpbdVec gpuVector(const btVector3& p, btScalar scale)
 {
     return {double(p.x()*scale),double(p.y()*scale),double(p.z()*scale)};
@@ -101,6 +108,9 @@ struct btDeformableGpuXpbdTgsWorld
     bool hasTargets=false;
     btVector3 origin=btVector3(0,0,0);
     bool hasOrigin=false;
+    // Temporary penetration diagnostics: previous transforms of static/kinematic rigids and the last logged setup.
+    std::map<const btCollisionObject*,btTransform> diagnosticTransforms;
+    std::string diagnosticSetup;
 
     bool fail(const char* message) { error=message;return false; }
     bool checked(int result) { if(!result) error=backend.error();return result!=0; }
@@ -451,6 +461,8 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     api->setGraphProgressCallback(state,m_gpuXpbdTgsGraphProgressUser,initializing?nullptr:m_gpuXpbdTgsGraphProgressCallback);
     cache.dispatcher=getDispatcher();
     const bool callbacks=getDispatcher()->reportToleratedContacts||queryOnly||m_internalPreTickCallback||m_internalPostDiscreteCollisionDetectionTickCallback||m_internalTickCallback||m_solverCallback||m_actions.size();
+    // Diagnostics: state at the contact query, to spot callbacks changing it before the step reuses those contacts.
+    std::vector<btGpuXpbdRigid> diagnosticQueryRigids;std::vector<btGpuXpbdNode> diagnosticQueryNodes;
     for(int phase=callbacks?0:1;phase<2;++phase)
     {
     std::vector<btSoftBody*> bodies;std::vector<int> offsets,owners;
@@ -804,6 +816,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
             filterGroups[{filters[i].group,filters[i].mask}].push_back(i);
         }
         if(!cache.checked(api->bodyFilters(state,int(filters.size()),filters.data()))) {fail(cache.error);return;}
+        int diagnosticExcluded=0,diagnosticNotifications=0;std::vector<std::pair<int,int>> diagnosticTolerated;
         for(auto ga=filterGroups.begin();ga!=filterGroups.end();++ga)
         for(auto gb=ga;gb!=filterGroups.end();++gb)
         {
@@ -818,6 +831,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
                     first->checkIsTolerated(second)||second->checkIsTolerated(first);
                 const bool notification=!first->hasContactResponse()||!second->hasContactResponse();
                 if(excluded||notification||tolerated) disabled.push_back({a,b});
+                if(excluded) ++diagnosticExcluded;else if(notification) ++diagnosticNotifications;else if(tolerated) diagnosticTolerated.push_back({a,b});
                 if(!excluded&&(notification||tolerated)) notifications.push_back({a,b,(((first->getCollisionFlags()|second->getCollisionFlags())&btCollisionObject::CF_FIND_ONLY_FIRST_TOUCH)?1:0)|(tolerated?2:0)});
             }
         }
@@ -828,6 +842,15 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         {
             if(!cache.checked(api->disabledPairs(state,int(disabled.size()),disabled.data()))) { fail(cache.error);return; }
             cache.disabled=disabled;
+            if(m_gpuXpbdTgsPenetrationDiagnostics)
+            {
+                // Tolerated pairs are not solved on the GPU: their penetrations are allowed by design.
+                std::string tolerated;
+                for(size_t i=0;i<diagnosticTolerated.size()&&i<40;++i)
+                    tolerated+=" "+std::to_string(diagnosticTolerated[i].first)+"-"+std::to_string(diagnosticTolerated[i].second);
+                appendDiagnostic(m_gpuXpbdTgsDiagnostics,"GPU_PENETRATION disabled pairs changed: %zu disabled (excluded %d, notification-only %d, tolerated %zu); tolerated responding pairs:%s%s",
+                    disabled.size(),diagnosticExcluded,diagnosticNotifications,diagnosticTolerated.size(),tolerated.empty()?" none":tolerated.c_str(),diagnosticTolerated.size()>40?" ...":"");
+            }
         }
         cache.notifications=std::move(notifications);
         cache.filterKey=std::move(filterKey);cache.filterCacheValid=cacheable;
@@ -876,9 +899,96 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         if(queryOnly) {m_gpuXpbdTgsError.clear();return;}
         if(m_internalPostDiscreteCollisionDetectionTickCallback) (*m_internalPostDiscreteCollisionDetectionTickCallback)(this,timeStep);
         if(m_solverCallback) (*m_solverCallback)(m_internalTime+timeStep,this);
+        diagnosticQueryRigids=rigidStates;diagnosticQueryNodes=nodes;
         // Repack inputs after callbacks: grab gains, forces, filters and frozen nodes can change here.
         continue;
     }
+    // Temporary penetration diagnostics: motion the swept contact search does not see this step.
+    // Printed only with a backend penetration report; lengths in the backend unit (mm).
+    std::string diagnosticContext;
+    if(m_gpuXpbdTgsPenetrationDiagnostics)
+    {
+        const double substepDt=double(timeStep)/double(btMax(1,m_gpuXpbdTgsSubsteps));
+        auto bodyOf=[&](const btCollisionObject* object){return m_collisionObjects.findLinearSearch(const_cast<btCollisionObject*>(object));};
+        char setup[512];
+        std::snprintf(setup,sizeof(setup),"dt=%.6g substeps=%d iterations=%d mmPerUnit=%.6g margin=%.4f maxMassRatio=%.4g materialMode=%d callbacks=%d rigids=%zu softBodies=%zu "
+            "gravityMotionPerSubstep=%.4f (gravity is folded into forces, the step's speculative gravity is zero)",
+            double(timeStep),m_gpuXpbdTgsSubsteps,m_gpuXpbdTgsIterations,double(units),margin,double(m_gpuXpbdTgsMaxMassRatio),m_gpuXpbdTgsMaterialMode,int(callbacks),
+            rigidBodies.size(),bodies.size(),double(getGravity().length()*units)*substepDt*substepDt);
+        if(cache.diagnosticSetup!=setup)
+        {
+            cache.diagnosticSetup=setup;
+            appendDiagnostic(m_gpuXpbdTgsDiagnostics,"GPU_PENETRATION setup %s",setup);
+            std::string indices;
+            for(int r=0;r<int(rigidBodies.size());++r)
+                indices+=" r"+std::to_string(r)+"=body"+std::to_string(bodyOf(rigidBodies[r]))+
+                    (rigidBodies[r]->isStaticObject()?"(static)":rigidBodies[r]->isKinematicObject()?"(kinematic)":"(dynamic)");
+            for(int b=0;b<int(bodies.size());++b)
+                indices+=" soft body"+std::to_string(owners[b])+"=nodes "+std::to_string(offsets[b])+".."+std::to_string(offsets[b]+bodies[b]->m_nodes.size()-1);
+            m_gpuXpbdTgsDiagnostics+="GPU_PENETRATION indices:"+indices+"\n";
+        }
+        // Callbacks between the contact query and the step: reused contacts were swept with the queried state.
+        if(diagnosticQueryRigids.size()==rigidStates.size())
+            for(int r=0;r<int(rigidStates.size());++r)
+            {
+                const auto &now=rigidStates[r],&queried=diagnosticQueryRigids[r];
+                const double moved=diagnosticLength(diagnosticDifference(now.position,queried.position));
+                const double linear=diagnosticLength(diagnosticDifference(now.linearVelocity,queried.linearVelocity));
+                const double angular=diagnosticLength(diagnosticDifference(now.angularVelocity,queried.angularVelocity));
+                if(moved>.1*margin||linear*substepDt>.1*margin||angular*substepDt>1.e-3)
+                    appendDiagnostic(diagnosticContext,"  rigid r%d body%d changed after the contact query: moved %.4f, velocity by %.4g /s (%.4f per substep), angular velocity by %.4g rad/s",
+                        r,bodyOf(rigidBodies[r]),moved,linear,linear*substepDt,angular);
+            }
+        if(diagnosticQueryNodes.size()==nodes.size())
+            for(int b=0;b<int(bodies.size());++b)
+            {
+                double worst=0;int worstNode=-1;
+                for(int n=offsets[b];n<offsets[b]+bodies[b]->m_nodes.size();++n)
+                {
+                    const double change=diagnosticLength(diagnosticDifference(nodes[n].velocity,diagnosticQueryNodes[n].velocity));
+                    if(change>worst) {worst=change;worstNode=n;}
+                }
+                if(worst*substepDt>.1*margin)
+                    appendDiagnostic(diagnosticContext,"  soft body%d node %d velocity changed by %.4g /s after the contact query (%.4f per substep)",owners[b],worstNode,worst,worst*substepDt);
+            }
+        // Static and kinematic rigids are swept only by their uploaded velocity; a host move without one teleports.
+        for(int r=0;r<int(rigidBodies.size());++r)
+        {
+            auto* rigid=rigidBodies[r];if(!rigid->isStaticOrKinematicObject()) continue;
+            const auto transform=rigid->getCenterOfMassTransform();
+            const auto previous=cache.diagnosticTransforms.find(rigid);
+            if(previous!=cache.diagnosticTransforms.end())
+            {
+                const double moved=double((transform.getOrigin()-previous->second.getOrigin()).length()*units);
+                const double angle=double(transform.getRotation().angleShortestPath(previous->second.getRotation()));
+                if(moved>.5*margin||angle>1.e-3)
+                    appendDiagnostic(diagnosticContext,"  %s rigid r%d body%d moved %.4f and rotated %.5f rad since the previous step; its uploaded velocity sweeps %.4f",
+                        rigid->isStaticObject()?"static":"kinematic",r,bodyOf(rigid),moved,angle,diagnosticLength(rigidStates[r].linearVelocity)*double(timeStep));
+            }
+            cache.diagnosticTransforms[rigid]=transform;
+        }
+        // The sweep uses velocity only: forces (gravity included) move parts further within the substep.
+        double worstRigid=0,worstRigidSwept=0,worstNode=0;int worstRigidIndex=-1,worstNodeIndex=-1;
+        for(int r=0;r<int(rigidStates.size());++r)
+        {
+            const auto& rigid=rigidStates[r];if(rigid.inverseMass<=0) continue;
+            const double motion=diagnosticLength(rigid.force)*rigid.inverseMass*substepDt*substepDt;
+            if(motion>worstRigid) {worstRigid=motion;worstRigidIndex=r;worstRigidSwept=diagnosticLength(rigid.linearVelocity)*substepDt;}
+        }
+        for(int n=0;n<int(nodes.size());++n)
+        {
+            if(nodes[n].inverseMass<=0) continue;
+            const double motion=diagnosticLength(forces[n])*nodes[n].inverseMass*substepDt*substepDt;
+            if(motion>worstNode) {worstNode=motion;worstNodeIndex=n;}
+        }
+        int worstNodeBody=-1;
+        for(int b=0;b<int(bodies.size());++b) if(worstNodeIndex>=offsets[b]&&worstNodeIndex<offsets[b]+bodies[b]->m_nodes.size()) worstNodeBody=owners[b];
+        appendDiagnostic(diagnosticContext,"  unswept force motion per substep: rigid r%d body%d %.4f (its swept velocity %.4f), node %d of soft body%d %.4f; margin %.4f; mouse springs %zu, kinematic targets %zu, attachments %zu, joints %zu",
+            worstRigidIndex,worstRigidIndex>=0?bodyOf(rigidBodies[worstRigidIndex]):-1,worstRigid,worstRigidSwept,worstNodeIndex,worstNodeBody,worstNode,margin,springs.size(),targets.size(),
+            attachments.size(),joints.size());
+    }
+    // Collects backend notes from the state updates above and sets whether this step is diagnosed.
+    diagnosticContext+=cache.backend.takeDiagnostics(m_gpuXpbdTgsPenetrationDiagnostics);
     btGpuXpbdStep config={double(timeStep),m_gpuXpbdTgsSubsteps,{0,0,0},0,0,m_gpuXpbdTgsIterations,0,0,1,m_gpuXpbdTgsMaterialMode};
     if(m_gpuXpbdTgsSettlingBody)
     {
@@ -895,6 +1005,12 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     if(!cache.checked(api->forces(state,int(forces.size()),forces.data()))||!cache.checked(api->step(state,&config))||
        !cache.checked(api->download(state,int(nodes.size()),nodes.data()))) { fail(cache.error);return; }
     if(!cache.checked(api->downloadRigids(state,int(rigidStates.size()),rigidStates.data()))) {fail(cache.error);return;}
+    if(m_gpuXpbdTgsPenetrationDiagnostics)
+    {
+        // The backend reports only steps with a penetration, invalid contacts, or every 120th step.
+        const auto report=cache.backend.takeDiagnostics(true);
+        if(!report.empty()) m_gpuXpbdTgsDiagnostics+=report+diagnosticContext;
+    }
     for(int r=0;r<int(rigidBodies.size());++r)
     {
         auto* rigid=rigidBodies[r];const auto& result=rigidStates[r];

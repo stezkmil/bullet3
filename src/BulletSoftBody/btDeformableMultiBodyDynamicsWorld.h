@@ -82,6 +82,9 @@ class btDeformableMultiBodyDynamicsWorld : public btMultiBodyDynamicsWorld
     bool m_gpuXpbdTgsReportImpulses = false;
     std::vector<btGpuXpbdTgsWorldContactImpulse> m_gpuXpbdTgsContactImpulses;
     std::string m_gpuXpbdTgsImpulseError;
+    // Temporary penetration diagnostics, collected per step for the host log.
+    bool m_gpuXpbdTgsPenetrationDiagnostics = false;
+    std::string m_gpuXpbdTgsDiagnostics;
 	btScalar m_gpuXpbdTgsKinematicTimeRemaining = 0;
 	btScalar m_gpuXpbdTgsMetersPerUnit = 1;
 	int m_gpuXpbdTgsSubsteps = 16, m_gpuXpbdTgsIterations = 50;
@@ -130,6 +133,9 @@ public:
     void setGpuXpbdTgsImpulseReporting(bool enabled) { m_gpuXpbdTgsReportImpulses=enabled; if(!enabled) m_gpuXpbdTgsContactImpulses.clear(); }
     const std::vector<btGpuXpbdTgsWorldContactImpulse>& getGpuXpbdTgsContactImpulses() const { return m_gpuXpbdTgsContactImpulses; }
     const std::string& getGpuXpbdTgsImpulseError() const { return m_gpuXpbdTgsImpulseError; }
+    // Temporary penetration diagnostics: lines prefixed GPU_PENETRATION, body IDs are collision object indices.
+    void setGpuXpbdTgsPenetrationDiagnostics(bool enabled) { m_gpuXpbdTgsPenetrationDiagnostics = enabled; }
+    std::string takeGpuXpbdTgsDiagnostics() { return std::exchange(m_gpuXpbdTgsDiagnostics, std::string()); }
 	// Extra search range in scene units; negative uses the solver default.
 	void setContactDiscoveryPadding(btScalar padding) { m_contactDiscoveryPadding = padding; }
 	// Positive ratios >= 1 bound nodal mass disparity, as in PhysX; zero preserves raw masses.
