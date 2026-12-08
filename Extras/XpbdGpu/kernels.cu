@@ -656,18 +656,19 @@ struct Bvh { int left,right,parent,triangle,body; };
 struct Box { V low,high; };
 __device__ V minimum(V a,V b) { return {fminf(a.x,b.x),fminf(a.y,b.y),fminf(a.z,b.z)}; }
 __device__ V maximum(V a,V b) { return {fmaxf(a.x,b.x),fmaxf(a.y,b.y),fmaxf(a.z,b.z)}; }
-extern "C" __global__ void skin(const Node* nodes,const Map* maps,V* positions,int count)
+// subset, when given, lists the vertices to update; frozen vertices keep their positions.
+extern "C" __global__ void skin(const Node* nodes,const Map* maps,V* positions,const int* subset,int count)
 {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;if(subset) i=subset[i];
     Map m=maps[i];V p=m.offset;
     for(int j=0;j<4;++j) if(m.nodes[j]>=0) p=p+nodePosition(nodes[m.nodes[j]])*m.weights[j];
     positions[i]=rigidIndex(m)>=0?rigidPosition(m):p;
 }
 // Speculative contacts: each surface vertex's predicted displacement during the next substep.
 // Contacts found along it keep their positive gap and stay inactive until it closes.
-extern "C" __global__ void speculate(const Node* nodes,const Map* maps,V* motion,int count,float dt,V gravity)
+extern "C" __global__ void speculate(const Node* nodes,const Map* maps,V* motion,const int* subset,int count,float dt,V gravity)
 {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;if(subset) i=subset[i];
     Map m=maps[i];V v={0,0,0};bool dynamic=false;
     if(rigidIndex(m)>=0) { v=rigidVelocity(m);dynamic=activeRigids[rigidIndex(m)].w>0; }
     else for(int j=0;j<4;++j) if(m.nodes[j]>=0) { v=v+nodeVelocity(nodes[m.nodes[j]])*m.weights[j];dynamic|=nodes[m.nodes[j]].w>0; }
@@ -687,7 +688,10 @@ __device__ Box sweptTriangle(const V* positions,const V* motion,Tri t)
     return merge(sweptPoint(positions[t.v[0]],motion[t.v[0]]),
         merge(sweptPoint(positions[t.v[1]],motion[t.v[1]]),sweptPoint(positions[t.v[2]],motion[t.v[2]])));
 }
-extern "C" __global__ void refit(const V* positions,const Tri* tris,const Bvh* tree,const int* leaves,Box* boxes,int* ready,int count,const V* motion)
+// Each refit adds two arrivals to a node with two refitted children, so the second sees an odd count and
+// counts need no reset. need, when given, holds a node's moving children; one moving child never waits.
+extern "C" __global__ void refit(const V* positions,const Tri* tris,const Bvh* tree,const int* leaves,Box* boxes,int* ready,int count,const V* motion,
+    const unsigned char* need)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
     int index=leaves[i];Tri t=tris[tree[index].triangle];
@@ -697,7 +701,7 @@ extern "C" __global__ void refit(const V* positions,const Tri* tris,const Bvh* t
     int parent=tree[index].parent;
     while(parent>=0)
     {
-        if(atomicAdd(ready+parent,1)==0) return;
+        if((!need||need[parent]==2)&&(atomicAdd(ready+parent,1)&1)==0) return;
         Box a=boxes[tree[parent].left],b=boxes[tree[parent].right];
         boxes[parent]={minimum(a.low,b.low),maximum(a.high,b.high)};
         __threadfence();parent=tree[parent].parent;
@@ -802,9 +806,10 @@ __device__ bool pairDisabled(int a,int b,const unsigned long long* pairs,int cou
 }
 extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const int* incident,
-    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion)
+    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion,
+    const int* subset)
 {
-    int vertex=blockIdx.x*blockDim.x+threadIdx.x;if(vertex>=count) return;
+    int vertex=blockIdx.x*blockDim.x+threadIdx.x;if(vertex>=count) return;if(subset) vertex=subset[vertex];
     Map point=maps[vertex];V p=positions[vertex];
     // Boxes are already swept by the triangles' motion; the query sweeps the vertex along its own.
     const Box query=sweptPoint(p,motion[vertex]);
@@ -953,9 +958,10 @@ __device__ float triangleSeparation(const V* a,const V* b,V an,V bn,float tolera
 }
 extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,
-    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion)
+    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion,
+    const int* subset)
 {
-    int indexA=blockIdx.x*blockDim.x+threadIdx.x;if(indexA>=count) return;
+    int indexA=blockIdx.x*blockDim.x+threadIdx.x;if(indexA>=count) return;if(subset) indexA=subset[indexA];
     Tri ta=tris[indexA];if(!movingTriangle(ta,maps,nodes)) return;
     const float motionA=triangleMotion(motion,ta);
     V a[3]={positions[ta.v[0]],positions[ta.v[1]],positions[ta.v[2]]};
@@ -1005,11 +1011,13 @@ extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map*
 // signed contact per source collision vertex and target deformable volume.
 extern "C" __global__ void discoverVolumeContacts(const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,
     const Box* boxes,const int* incident,const int* volumeBodies,int volumeCount,int vertexCount,
-    Contact* cache,int* contactCount,int capacity,float margin,int* failure,const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount)
+    Contact* cache,int* contactCount,int capacity,float margin,int* failure,const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,
+    const int* subset)
 {
     int job=blockIdx.x*blockDim.x+threadIdx.x;
     if(job>=vertexCount*volumeCount) return;
-    int vertex=job%vertexCount,target=volumeBodies[job/vertexCount],source=maps[vertex].body;
+    int vertex=job%vertexCount,target=volumeBodies[job/vertexCount];if(subset) vertex=subset[vertex];
+    int source=maps[vertex].body;
     if(!incident[vertex]||pairDisabled(source,target,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount)) return;
     bool sourceVolume=false;for(int j=0;j<volumeCount;++j) sourceVolume|=volumeBodies[j]==source;
     if(!sourceVolume) return;
@@ -1039,6 +1047,35 @@ extern "C" __global__ void discoverVolumeContacts(const Map* maps,const V* posit
     {
         int slot=atomicAdd(contactCount,1);if(slot>=capacity) { atomicExch(failure,4);return; }cache[slot]=result;
     }
+}
+// Frozen surface parts (rigids with no inverse mass and no velocity) keep their positions, motion and boxes,
+// so each substep updates and queries only these subsets; the discovery kernels would skip frozen elements anyway.
+// counts: moving vertices, queried vertices, volume vertices, moving leaves. Without fill, only counts.
+extern "C" __global__ void partitionVertices(const Map* maps,const int* incident,const int* frozen,const int* volumeBodies,int volumeCount,int count,
+    int* moving,int* queried,int* volume,int* counts,int fill)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const Map m=maps[i];const bool still=rigidIndex(m)>=0&&frozen[rigidIndex(m)];
+    if(!still) {int slot=atomicAdd(counts,1);if(fill) moving[slot]=i;}
+    if(!still||!incident[i]) {int slot=atomicAdd(counts+1,1);if(fill) queried[slot]=i;}
+    bool inVolume=false;for(int j=0;j<volumeCount;++j) inVolume|=volumeBodies[j]==m.body;
+    if(inVolume&&incident[i]) {int slot=atomicAdd(counts+2,1);if(fill) volume[slot]=i;}
+}
+// Also marks moving leaves and their ancestors in marks.
+extern "C" __global__ void partitionLeaves(const Map* maps,const Tri* tris,const Bvh* tree,const int* leaves,const int* frozen,int count,
+    int* movingLeaves,int* movingTriangles,int* marks,int* counts,int fill)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const int leaf=leaves[i],triangle=tree[leaf].triangle;const Map m=maps[tris[triangle].v[0]];
+    if(rigidIndex(m)>=0&&frozen[rigidIndex(m)]) return;
+    const int slot=atomicAdd(counts+3,1);if(!fill) return;
+    movingLeaves[slot]=leaf;movingTriangles[slot]=triangle;
+    for(int n=leaf;n>=0&&atomicExch(marks+n,1)==0;n=tree[n].parent) {}
+}
+extern "C" __global__ void countMovingChildren(const Bvh* tree,const int* marks,unsigned char* need,int count)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const Bvh node=tree[i];need[i]=node.triangle<0&&marks[i]?(unsigned char)(marks[node.left]+marks[node.right]):0;
 }
 // One warp per pair, preserving the cooperative layout of PhysX's GJK/EPA.
 extern "C" __global__ void refineTriangleContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
@@ -1501,6 +1538,37 @@ extern "C" __global__ void solveAttachmentColors(Node* nodes,Rigid* bodies,V* ac
         for(int i=threadIdx.x;i<range.y;i+=blockDim.x) solveAttachment(nodes,bodies,accumulated,attachments[range.x+i],dt);
         __syncthreads();
     }
+}
+// Soft-to-soft attachments solved all at once: each splits a node's mass among the attachments on it,
+// and the node moves by the average of their corrections, as with the material copies.
+extern "C" __global__ void solveSplitAttachments(const Node* nodes,const Attachment* attachments,const int* references,V* deltas,int count,float dt)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const Attachment a=attachments[i];
+    const auto pa=endpointPosition(a.a,nodes,nullptr),pb=endpointPosition(a.b,nodes,nullptr);
+    const V error=(pa.high-pb.high)+(pa.low-pb.low);
+    float response=a.compliance/(dt*dt);
+    for(int k=0;k<2;++k)
+    {
+        const Endpoint& e=k?a.b:a.a;
+        for(int j=0;j<4;++j) if(e.nodes[j]>=0) response+=nodes[e.nodes[j]].w*references[e.nodes[j]]*e.weights[j]*e.weights[j];
+    }
+    if(response<=0) return;
+    const V impulse=error*(-1.f/(response*dt));
+    for(int k=0;k<2;++k)
+    {
+        const Endpoint& e=k?a.b:a.a;const float sign=k?-1.f:1.f;
+        for(int j=0;j<4;++j) if(e.nodes[j]>=0)
+        {
+            const int n=e.nodes[j];add(deltas+n,impulse*(sign*nodes[n].w*references[n]*e.weights[j]));
+        }
+    }
+}
+extern "C" __global__ void applySplitAttachments(Node* nodes,V* accumulated,const int* touched,const int* references,V* deltas,int count,float dt)
+{
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const int n=touched[i];const V dv=deltas[n]*(1.f/references[n]);deltas[n]={0,0,0};
+    addVelocity(nodes[n],dv);const V dx=dv*dt;addPosition(nodes[n],dx);accumulated[n]=accumulated[n]+dx;
 }
 __device__ Rigid jointBody(const Rigid* bodies,int id)
 {

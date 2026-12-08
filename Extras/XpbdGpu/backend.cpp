@@ -42,6 +42,15 @@ struct State
     // Anchors on a heavily anchored rigid, solved as one block per rigid: (begin,count,rigid,0) per group.
     CUdeviceptr rigidGroupAnchors=0,rigidGroups=0;std::vector<std::array<int,4>> rigidGroupsHost;
     void clearRigidGroups() { for(auto p:{rigidGroupAnchors,rigidGroups}) if(p) cuMemFree(p);rigidGroupAnchors=rigidGroups=0;rigidGroupsHost.clear(); }
+    // Soft-to-soft attachments, solved in parallel with node mass split by references (attachments per node).
+    CUfunction solveSplitAttachments=nullptr,applySplitAttachments=nullptr;
+    CUdeviceptr splitAttachments=0,splitReferences=0,splitNodes=0,splitDeltas=0;int splitAttachmentCount=0,splitNodeCount=0;
+    std::vector<int> splitReferencesHost;
+    void clearSplitAttachments()
+    {
+        for(auto p:{splitAttachments,splitReferences,splitNodes,splitDeltas}) if(p) cuMemFree(p);
+        splitAttachments=splitReferences=splitNodes=splitDeltas=0;splitAttachmentCount=splitNodeCount=0;splitReferencesHost.clear();
+    }
     CUfunction solveJoints=nullptr;
     CUdeviceptr joints=0;
     std::vector<int> jointBatches;
@@ -94,6 +103,20 @@ struct State
     int frictionCount=0;
     CUdeviceptr accumulated=0;
     CUdeviceptr maps=0,positions=0,triangles=0,tree=0,leaves=0,boxes=0,ready=0,corrections=0;
+    // Surface subsets that move: frozen parts (static rigids at rest) keep positions, motion and boxes between substeps.
+    CUfunction partitionVertices=nullptr,partitionLeaves=nullptr,countMovingChildren=nullptr;
+    CUdeviceptr frozenRigids=0,partitionCounts=0,movingChildren=0;
+    CUdeviceptr movingVertices=0,queriedVertices=0,volumeVertices=0,movingLeaves=0,movingTriangles=0;
+    int movingVertexCount=0,queriedVertexCount=0,volumeVertexCount=0,movingLeafCount=0;
+    std::vector<char> frozen;std::vector<gpu::btGpuXpbdRigid> frozenStates;
+    bool partitionStale=true,frozenStale=true;
+    void clearPartition()
+    {
+        for(auto p:{frozenRigids,partitionCounts,movingChildren,movingVertices,queriedVertices,volumeVertices,movingLeaves,movingTriangles}) if(p) cuMemFree(p);
+        frozenRigids=partitionCounts=movingChildren=movingVertices=queriedVertices=volumeVertices=movingLeaves=movingTriangles=0;
+        movingVertexCount=queriedVertexCount=volumeVertexCount=movingLeafCount=0;frozen.clear();frozenStates.clear();
+        partitionStale=frozenStale=true;
+    }
     CUdeviceptr contactCache=0,contactCount=0,references=0;
     int contactCapacity=1048576;
     int count=0;
@@ -112,7 +135,7 @@ struct State
         clearSurface();
         if(joints) cuMemFree(joints);joints=0;jointBatches.clear();
         for(auto p:{rigids,acceptedRigids,attachments,startRigids,rigidImpulse,rigidTorqueImpulse,rigidReferences}) if(p) cuMemFree(p);
-        rigids=acceptedRigids=attachments=startRigids=rigidImpulse=rigidTorqueImpulse=rigidReferences=0;rigidCount=0;attachmentBatches.clear();clearAttachmentSchedule();clearRigidGroups();
+        rigids=acceptedRigids=attachments=startRigids=rigidImpulse=rigidTorqueImpulse=rigidReferences=0;rigidCount=0;attachmentBatches.clear();clearAttachmentSchedule();clearRigidGroups();clearSplitAttachments();
         for(auto p:{copies,copyActive,fastTets,rotations,acceptedRotations}) if(p) cuMemFree(p);
         copies=copyActive=fastTets=rotations=acceptedRotations=0;copyLanes=0;fastBatches.clear();
         for(auto p:{nodes,tets,forces,failure,targets,driveStart,inverseMasses,accumulated,acceptedNodes,springs}) if(p) cuMemFree(p);
@@ -146,6 +169,7 @@ struct State
         for(auto p:{maps,positions,triangles,tree,leaves,boxes,ready,corrections,contactCache,contactCount,references,motion}) if(p) cuMemFree(p);
         contactCache=contactCount=references=motion=0;
         maps=positions=triangles=tree=leaves=boxes=ready=corrections=0;vertexCount=triangleCount=treeCount=0;
+        clearPartition();
     }
     void clearGraph()
     {
@@ -198,6 +222,11 @@ void* create()
            s->check(cuModuleGetFunction(&s->solveAttachments,s->module,"solveAttachments")) &&
            s->check(cuModuleGetFunction(&s->solveAttachmentColors,s->module,"solveAttachmentColors")) &&
            s->check(cuModuleGetFunction(&s->solveRigidAnchorGroups,s->module,"solveRigidAnchorGroups")) &&
+           s->check(cuModuleGetFunction(&s->solveSplitAttachments,s->module,"solveSplitAttachments")) &&
+           s->check(cuModuleGetFunction(&s->applySplitAttachments,s->module,"applySplitAttachments")) &&
+           s->check(cuModuleGetFunction(&s->partitionVertices,s->module,"partitionVertices")) &&
+           s->check(cuModuleGetFunction(&s->partitionLeaves,s->module,"partitionLeaves")) &&
+           s->check(cuModuleGetFunction(&s->countMovingChildren,s->module,"countMovingChildren")) &&
            s->check(cuModuleGetFunction(&s->solveJoints,s->module,"solveJoints")) &&
            s->check(cuModuleGetFunction(&s->checkRigids,s->module,"checkRigids")) &&
            s->check(cuModuleGetFunction(&s->bindRigids,s->module,"bindRigids")) &&
@@ -237,6 +266,11 @@ void* create()
 }
 bool finite(gpu::btGpuXpbdVec v) { return std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.z); }
 bool sameVector(gpu::btGpuXpbdVec a,gpu::btGpuXpbdVec b) { return a.x==b.x&&a.y==b.y&&a.z==b.z; }
+bool stillRigid(const gpu::btGpuXpbdRigid& r)
+{
+    constexpr gpu::btGpuXpbdVec zero={0,0,0};
+    return r.inverseMass==0&&sameVector(r.linearVelocity,zero)&&sameVector(r.angularVelocity,zero);
+}
 int upload(void* value,int count,const gpu::btGpuXpbdNode* nodes,int tetCount,const gpu::btGpuXpbdTet* tets)
 {
     auto& s=*static_cast<State*>(value);Current current(s);if(!current.valid) return 0;
@@ -331,10 +365,65 @@ int updateNodes(void* value,int count,const gpu::btGpuXpbdNode* nodes)
     return s.check(cuMemcpyHtoD(s.nodes,nodes,size_t(count)*sizeof(*nodes))) &&
         s.check(cuMemcpyHtoD(s.inverseMasses,masses.data(),masses.size()*sizeof(float)));
 }
+// Frozen vertices keep the positions of the last refresh.
 bool updateSurface(State& s)
 {
-    void* args[]={&s.nodes,&s.maps,&s.positions,&s.vertexCount};
-    return s.launch(s.skin,s.vertexCount,args);
+    void* args[]={&s.nodes,&s.maps,&s.positions,&s.movingVertices,&s.movingVertexCount};
+    return s.launch(s.skin,s.movingVertexCount,args);
+}
+// Splits the surface into frozen and moving parts; a counting pass sizes the moving lists.
+bool partitionSurface(State& s)
+{
+    std::vector<gpu::btGpuXpbdRigid> states(s.rigidCount);
+    if(s.rigidCount&&!s.check(cuMemcpyDtoH(states.data(),s.rigids,states.size()*sizeof(states[0])))) return 0;
+    std::vector<int> frozen(s.rigidCount);
+    for(int i=0;i<s.rigidCount;++i) frozen[i]=stillRigid(states[i]);
+    if((!s.frozenRigids&&s.rigidCount&&!s.check(cuMemAlloc(&s.frozenRigids,size_t(s.rigidCount)*sizeof(int))))||
+       (!s.partitionCounts&&!s.check(cuMemAlloc(&s.partitionCounts,4*sizeof(int))))||
+       (!s.movingChildren&&!s.check(cuMemAlloc(&s.movingChildren,size_t(s.treeCount))))||
+       (s.rigidCount&&!s.check(cuMemcpyHtoD(s.frozenRigids,frozen.data(),frozen.size()*sizeof(int))))) return 0;
+    int counts[4]={};
+    // ready serves as the moving-node marks here; the refresh that follows resets it.
+    const auto run=[&](int fill)
+    {
+        void* vertexArgs[]={&s.maps,&s.incident,&s.frozenRigids,&s.volumeBodies,&s.volumeCount,&s.vertexCount,
+            &s.movingVertices,&s.queriedVertices,&s.volumeVertices,&s.partitionCounts,&fill};
+        void* leafArgs[]={&s.maps,&s.triangles,&s.tree,&s.leaves,&s.frozenRigids,&s.triangleCount,
+            &s.movingLeaves,&s.movingTriangles,&s.ready,&s.partitionCounts,&fill};
+        return s.check(cuMemsetD32Async(s.partitionCounts,0,4,s.stream))&&s.check(cuMemsetD32Async(s.ready,0,s.treeCount,s.stream))&&
+            s.launch(s.partitionVertices,s.vertexCount,vertexArgs)&&s.launch(s.partitionLeaves,s.triangleCount,leafArgs)&&
+            s.check(cuStreamSynchronize(s.stream))&&s.check(cuMemcpyDtoH(counts,s.partitionCounts,sizeof(counts)));
+    };
+    if(!run(0)) return 0;
+    s.clearGraph();
+    for(auto p:{s.movingVertices,s.queriedVertices,s.volumeVertices,s.movingLeaves,s.movingTriangles}) if(p) cuMemFree(p);
+    s.movingVertices=s.queriedVertices=s.volumeVertices=s.movingLeaves=s.movingTriangles=0;
+    s.movingVertexCount=s.queriedVertexCount=s.volumeVertexCount=s.movingLeafCount=0;
+    const auto allocate=[&](CUdeviceptr& p,int n) { return !n||s.check(cuMemAlloc(&p,size_t(n)*sizeof(int))); };
+    if(!allocate(s.movingVertices,counts[0])||!allocate(s.queriedVertices,counts[1])||!allocate(s.volumeVertices,counts[2])||
+       !allocate(s.movingLeaves,counts[3])||!allocate(s.movingTriangles,counts[3])||!run(1)) return 0;
+    void* childArgs[]={&s.tree,&s.ready,&s.movingChildren,&s.treeCount};
+    if(!s.launch(s.countMovingChildren,s.treeCount,childArgs)) return 0;
+    s.movingVertexCount=counts[0];s.queriedVertexCount=counts[1];s.volumeVertexCount=counts[2];s.movingLeafCount=counts[3];
+    s.frozen.assign(frozen.begin(),frozen.end());s.frozenStates=std::move(states);
+    s.partitionStale=false;s.frozenStale=true;return 1;
+}
+// Recomputes every surface position, motion and box, frozen ones included.
+bool refreshSurface(State& s)
+{
+    CUdeviceptr all=0;unsigned char* waitForBoth=nullptr;
+    void* skinArgs[]={&s.nodes,&s.maps,&s.positions,&all,&s.vertexCount};
+    void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&all,&s.vertexCount,&s.speculativeDt,&s.speculativeGravity};
+    void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.leaves,&s.boxes,&s.ready,&s.triangleCount,&s.motion,&waitForBoth};
+    if(!s.launch(s.skin,s.vertexCount,skinArgs)||!s.launch(s.speculate,s.vertexCount,speculateArgs)||
+       !s.check(cuMemsetD32Async(s.ready,0,s.treeCount,s.stream))||!s.launch(s.refit,s.triangleCount,refitArgs)) return 0;
+    s.frozenStale=false;return 1;
+}
+// Outside graph capture: the partition changes launch sizes, and the refresh runs only when frozen parts moved.
+bool prepareSurface(State& s)
+{
+    if(!s.vertexCount) return 1;
+    return (!s.partitionStale||partitionSurface(s))&&(!s.frozenStale||refreshSurface(s));
 }
 int bodyFilters(void* value,int count,const gpu::btGpuXpbdBodyFilter* filters)
 {
@@ -577,7 +666,7 @@ int surfacePositions(void* value,int count,gpu::btGpuXpbdVec* positions)
 {
     auto& s=*static_cast<State*>(value);Current current(s);if(!current.valid) return 0;
     if(count!=s.vertexCount||!positions) { s.error="Surface download count mismatch";return 0; }
-    return updateSurface(s)&&s.check(cuMemcpyDtoH(positions,s.positions,count*sizeof(*positions)));
+    return prepareSurface(s)&&updateSurface(s)&&s.check(cuMemcpyDtoH(positions,s.positions,count*sizeof(*positions)));
 }
 int embed(void* value,int count,const gpu::btGpuXpbdVec* points,int begin,int end,int body,gpu::btGpuXpbdSurfaceVertex* maps)
 {
@@ -671,6 +760,14 @@ int setRigids(void* value,int count,const gpu::btGpuXpbdRigid* bodies,bool updat
                 if(!sameVector(a.position,b.position)||!sameVector(a.positionResidual,b.positionResidual)||a.inverseMass!=b.inverseMass||
                    !std::equal(a.orientation,a.orientation+4,b.orientation)) {s.contactsReady=false;break;}
             }
+        // A frozen rigid that gains mass or velocity moves with the solver again; one posed from outside needs new boxes.
+        for(size_t i=0;i<s.frozen.size()&&!s.partitionStale;++i) if(s.frozen[i])
+        {
+            const auto& a=bodies[i];auto& b=s.frozenStates[i];
+            if(!stillRigid(a)) s.partitionStale=true;
+            else if(!sameVector(a.position,b.position)||!sameVector(a.positionResidual,b.positionResidual)||
+                    !std::equal(a.orientation,a.orientation+4,b.orientation)) {s.frozenStale=true;b=a;}
+        }
         return !count||s.check(cuMemcpyHtoD(s.rigids,bodies,size_t(count)*sizeof(*bodies)));
     }
     CUdeviceptr next=0,accepted=0,start=0,impulse=0,torque=0,references=0;
@@ -684,7 +781,7 @@ int setRigids(void* value,int count,const gpu::btGpuXpbdRigid* bodies,bool updat
     s.clearSurface();for(auto p:{s.rigids,s.acceptedRigids,s.attachments,s.startRigids,s.rigidImpulse,s.rigidTorqueImpulse,s.rigidReferences}) if(p) cuMemFree(p);
     if(s.joints) cuMemFree(s.joints);s.joints=0;s.jointBatches.clear();
     s.startRigids=start;s.rigidImpulse=impulse;s.rigidTorqueImpulse=torque;s.rigidReferences=references;
-    s.rigids=next;s.acceptedRigids=accepted;s.rigidCount=count;s.attachments=0;s.attachmentBatches.clear();s.clearAttachmentSchedule();s.clearRigidGroups();
+    s.rigids=next;s.acceptedRigids=accepted;s.rigidCount=count;s.attachments=0;s.attachmentBatches.clear();s.clearAttachmentSchedule();s.clearRigidGroups();s.clearSplitAttachments();
     void* args[]={&s.rigids,&s.startRigids,&s.rigidImpulse,&s.rigidTorqueImpulse,&s.rigidReferences};
     return s.launch(s.bindRigids,1,args)&&s.check(cuStreamSynchronize(s.stream));
 }
@@ -757,10 +854,19 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
         }
         if(int(groupAnchors.size())>begin) groups.push_back({begin,int(groupAnchors.size())-begin,rigid,0});
     }
+    // Coloring serializes attachments sharing a node; those between soft points are solved in parallel instead.
+    std::vector<char> split(count,0);std::vector<int> splitReferences(s.count,0),splitNodes;
+    std::vector<gpu::btGpuXpbdAttachment> splitAttachments;
+    for(int i=0;i<count;++i)
+    {
+        if(grouped[i]||input[i].a.rigid>=0||input[i].b.rigid>=0) continue;
+        split[i]=1;splitAttachments.push_back(input[i]);
+        for(int entity:entitiesOf[i]) if(splitReferences[entity]++==0) splitNodes.push_back(entity);
+    }
     std::vector<std::vector<int>> colors,entityColors(size_t(s.count)+s.rigidCount);
     for(int i=0;i<count;++i)
     {
-        if(grouped[i]) continue;
+        if(grouped[i]||split[i]) continue;
         const auto& entities=entitiesOf[i];
         std::vector<bool> used(colors.size(),false);for(int entity:entities) for(int c:entityColors[entity]) used[c]=true;
         int c=0;while(c<int(used.size())&&used[c]) ++c;if(c==int(colors.size())) colors.emplace_back();
@@ -769,9 +875,10 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
     std::vector<gpu::btGpuXpbdAttachment> ordered;std::vector<int> batches{0};
     for(const auto& color:colors) {for(int i:color) ordered.push_back(input[i]);batches.push_back(int(ordered.size()));}
     // Captured kernels retain pointers and batch bounds; values can change in place.
-    if(batches==s.attachmentBatches&&groups==s.rigidGroupsHost)
+    if(batches==s.attachmentBatches&&groups==s.rigidGroupsHost&&splitReferences==s.splitReferencesHost&&int(splitAttachments.size())==s.splitAttachmentCount)
         return (ordered.empty()||s.check(cuMemcpyHtoD(s.attachments,ordered.data(),ordered.size()*sizeof(ordered[0]))))&&
-            (groupAnchors.empty()||s.check(cuMemcpyHtoD(s.rigidGroupAnchors,groupAnchors.data(),groupAnchors.size()*sizeof(groupAnchors[0]))));
+            (groupAnchors.empty()||s.check(cuMemcpyHtoD(s.rigidGroupAnchors,groupAnchors.data(),groupAnchors.size()*sizeof(groupAnchors[0]))))&&
+            (splitAttachments.empty()||s.check(cuMemcpyHtoD(s.splitAttachments,splitAttachments.data(),splitAttachments.size()*sizeof(splitAttachments[0]))));
     CUdeviceptr next=0;if(!s.copy(next,ordered.data(),ordered.size()*sizeof(ordered[0]))) {if(next) cuMemFree(next);return 0;}
     CUdeviceptr nextGroupAnchors=0,nextGroups=0;
     if(!s.copy(nextGroupAnchors,groupAnchors.data(),groupAnchors.size()*sizeof(groupAnchors[0]))||
@@ -796,6 +903,16 @@ int attachments(void* value,int count,const gpu::btGpuXpbdAttachment* input)
     CUdeviceptr scheduleBuffer=0;
     if(!schedule.empty()&&!s.copy(scheduleBuffer,schedule.data(),schedule.size()*sizeof(int)))
         {for(auto p:{next,nextGroupAnchors,nextGroups}) if(p) cuMemFree(p);return 0;}
+    CUdeviceptr nextSplit=0,nextReferences=0,nextSplitNodes=0,nextDeltas=0;
+    const std::vector<gpu::btGpuXpbdVec> zeroDeltas(splitNodes.empty()?0:size_t(s.count),gpu::btGpuXpbdVec{0,0,0});
+    if(!s.copy(nextSplit,splitAttachments.data(),splitAttachments.size()*sizeof(splitAttachments[0]))||
+       !s.copy(nextReferences,splitReferences.data(),splitNodes.empty()?0:splitReferences.size()*sizeof(int))||
+       !s.copy(nextSplitNodes,splitNodes.data(),splitNodes.size()*sizeof(int))||
+       !s.copy(nextDeltas,zeroDeltas.data(),zeroDeltas.size()*sizeof(zeroDeltas[0])))
+        {for(auto p:{next,nextGroupAnchors,nextGroups,scheduleBuffer,nextSplit,nextReferences,nextSplitNodes,nextDeltas}) if(p) cuMemFree(p);return 0;}
+    s.clearSplitAttachments();
+    s.splitAttachments=nextSplit;s.splitReferences=nextReferences;s.splitNodes=nextSplitNodes;s.splitDeltas=nextDeltas;
+    s.splitAttachmentCount=int(splitAttachments.size());s.splitNodeCount=int(splitNodes.size());s.splitReferencesHost=std::move(splitReferences);
     s.clearGraph();if(s.attachments) cuMemFree(s.attachments);s.attachments=next;s.attachmentBatches=std::move(batches);
     s.clearAttachmentSchedule();s.attachmentSchedule=scheduleBuffer;s.attachmentScheduleHost=std::move(schedule);s.attachmentRuns=std::move(runs);
     s.attachmentForwardRuns=forwardRuns;
@@ -859,17 +976,17 @@ bool resetRigidCorrections(State& s)
 bool discoverSurfaceContacts(State& s)
 {
     if(!s.vertexCount) return true;
-            if(!updateSurface(s)||!s.check(cuMemsetD32Async(s.ready,0,s.treeCount,s.stream))||!s.check(cuMemsetD32Async(s.contactCount,0,1,s.stream))) return 0;
-            void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&s.vertexCount,&s.speculativeDt,&s.speculativeGravity};
-            if(!s.launch(s.speculate,s.vertexCount,speculateArgs)) return 0;
-            void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.leaves,&s.boxes,&s.ready,&s.triangleCount,&s.motion};
-            if(!s.launch(s.refit,s.triangleCount,refitArgs)) return 0;
-            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.vertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion};
-            if(!s.launch(s.discoverContacts,s.vertexCount,contactArgs)) return 0;
-            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.triangleCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion};
-            if(!s.launch(s.discoverTriangleContacts,s.triangleCount,triangleArgs)) return 0;
-            void* volumeArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.incident,&s.volumeBodies,&s.volumeCount,&s.vertexCount,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount};
-            if(!s.launch(s.discoverVolumeContacts,s.vertexCount*s.volumeCount,volumeArgs)) return 0;
+            if(!updateSurface(s)||!s.check(cuMemsetD32Async(s.contactCount,0,1,s.stream))) return 0;
+            void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&s.speculativeDt,&s.speculativeGravity};
+            if(!s.launch(s.speculate,s.movingVertexCount,speculateArgs)) return 0;
+            void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.movingLeaves,&s.boxes,&s.ready,&s.movingLeafCount,&s.motion,&s.movingChildren};
+            if(!s.launch(s.refit,s.movingLeafCount,refitArgs)) return 0;
+            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.queriedVertices};
+            if(!s.launch(s.discoverContacts,s.queriedVertexCount,contactArgs)) return 0;
+            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.movingTriangles};
+            if(!s.launch(s.discoverTriangleContacts,s.movingLeafCount,triangleArgs)) return 0;
+            void* volumeArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.incident,&s.volumeBodies,&s.volumeCount,&s.volumeVertexCount,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.volumeVertices};
+            if(!s.launch(s.discoverVolumeContacts,s.volumeVertexCount*s.volumeCount,volumeArgs)) return 0;
             void* refineArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.motion};
             if(!s.check(cuLaunchKernel(s.refineTriangleContacts,1024,1,1,32,4,1,0,s.stream,refineArgs,nullptr))) return 0;
             void* completeArgs[]={&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.motion};
@@ -950,6 +1067,12 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
             void* rigidApply[]={&s.rigids,&s.rigidCount,&dt,&velocityOnly};
             if(!s.launch(s.applyRigidContacts,s.rigidCount,rigidApply)) return 0;
         }
+        // Split attachments enclose the colored sweeps, keeping their symmetric order.
+        void* splitArgs[]={&s.nodes,&s.splitAttachments,&s.splitReferences,&s.splitDeltas,&s.splitAttachmentCount,&dt};
+        void* splitApplyArgs[]={&s.nodes,&s.accumulated,&s.splitNodes,&s.splitReferences,&s.splitDeltas,&s.splitNodeCount,&dt};
+        const auto solveSplit=[&]
+        { return s.launch(s.solveSplitAttachments,s.splitAttachmentCount,splitArgs)&&s.launch(s.applySplitAttachments,s.splitNodeCount,splitApplyArgs); };
+        if(!solveSplit()) return 0;
         for(size_t r=0;r<=s.attachmentRuns.size();++r)
         {
             if(r==s.attachmentForwardRuns&&!s.rigidGroupsHost.empty())
@@ -970,6 +1093,7 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
             void* args[]={&s.nodes,&s.rigids,&s.accumulated,&s.attachments,&begin,&count,&dt};
             if(!s.launch(s.solveAttachments,count,args)) return 0;
         }
+        if(!solveSplit()) return 0;
         for(size_t c=1;c<s.jointBatches.size();++c)
         {
             int begin=s.jointBatches[c-1],count=s.jointBatches[c]-begin;
@@ -1031,6 +1155,7 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
     if(speculativeDt>s.speculativeDt) s.contactsReady=false;
     s.speculativeDt=speculativeDt;
     s.speculativeGravity=config->gravity;
+    if(!prepareSurface(s)) return 0;
     auto cached=std::find_if(s.graphs.begin(),s.graphs.end(),[&](const State::Graph& g){return sameStep(*config,g.config);});
     if(cached==s.graphs.end())
     {
@@ -1139,7 +1264,7 @@ int contacts(void* value,int pairCount,const gpu::btGpuXpbdNotificationPair* pai
     if(s.rigidCount&&!s.check(cuMemcpyDtoDAsync(s.startRigids,s.rigids,size_t(s.rigidCount)*sizeof(gpu::btGpuXpbdRigid),s.stream))) return 0;
     if(!s.check(cuMemsetD32Async(s.failure,0,1,s.stream))||!s.check(cuMemsetD32Async(s.reportCount,0,1,s.stream))||
        !s.check(cuMemsetD32Async(s.accumulated,0,s.count*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))||
-       !discoverSurfaceContacts(s)) return 0;
+       !prepareSurface(s)||!discoverSurfaceContacts(s)) return 0;
     void* reportArgs[]={&s.positions,&s.maps,&s.triangles,&s.vertexTriangles,&s.contactCache,&s.contactCount,&s.reports,&s.reportCount,&s.contactCapacity,&s.failure};
     if(!s.launch(s.reportContacts,s.contactCapacity,reportArgs)) return 0;
     if(!jobs.empty())
