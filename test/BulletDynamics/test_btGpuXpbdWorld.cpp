@@ -925,13 +925,22 @@ static void testAutomaticSubsteps()
     require(world.getGpuXpbdTgsSubstepsUsed()==6,"substeps stay raised for 9 calm steps");
     world.stepSimulation(dt,0);
     require(world.getGpuXpbdTgsSubstepsUsed()==1,"after 10 calm steps substeps drop to what those steps needed");
-    // 0.5 m/s moves 0.5 mm per 1 ms step: five 0.1 mm margins, snapped to 6 substeps, but only with an obstacle in reach.
+    // 0.5 m/s moves 0.5 mm per 1 ms step: five 0.1 mm approaches, snapped to 6 substeps, but only with an obstacle in reach.
     placeSlab(btScalar(.09));
     body.setVelocity(btVector3(btScalar(.5),0,0));
     world.stepSimulation(dt,0);
     require(world.getGpuXpbdTgsSubstepsUsed()==1,"speed far from any obstacle needs no extra substeps");
     top=-BT_LARGE_FLOAT;for(int i=0;i<body.m_nodes.size();++i) top=btMax(top,body.m_nodes[i].m_x.y());
     placeSlab(btScalar(.0003)+top-btScalar(.01));
+    // The approach one substep resolves does not grow with the contact search range: a 1 mm search still needs 6.
+    world.setContactDiscoveryPadding(btScalar(.001));
+    body.setVelocity(btVector3(btScalar(.5),0,0));
+    world.stepSimulation(dt,0);
+    require(world.getGpuXpbdTgsSubstepsUsed()==6,"a larger contact search does not lower substeps for speed");
+    world.setContactDiscoveryPadding(-1);
+    body.setVelocity(btVector3(0,0,0));
+    for(int i=0;i<10;++i) world.stepSimulation(dt,0);
+    require(world.getGpuXpbdTgsSubstepsUsed()==1,"substeps drop after 10 calm steps near an obstacle");
     body.setVelocity(btVector3(btScalar(.5),0,0));
     world.stepSimulation(dt,0);
     require(world.getGpuXpbdTgsSubstepsUsed()==6,"speed near an obstacle raises substeps to the next level");

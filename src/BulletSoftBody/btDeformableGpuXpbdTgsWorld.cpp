@@ -79,6 +79,8 @@ double vectorLength(const btGpuXpbdVec& v) { return std::sqrt(v.x*v.x+v.y*v.y+v.
 constexpr int automaticSubstepLevels[]={1,2,3,4,6,8,12,16,24,32,48,64};
 // Steps the required count must stay lower before the automatic count drops to it.
 constexpr int automaticSubstepCalmSteps=10;
+// Approach (mm) one substep resolves against many contacts; a solver property, independent of the contact search range.
+constexpr double automaticSubstepApproach=.1;
 }
 
 struct btDeformableGpuXpbdTgsWorld
@@ -113,14 +115,13 @@ struct btDeformableGpuXpbdTgsWorld
     bool fail(const char* message) { error=message;return false; }
     bool checked(int result) { if(!result) error=backend.error();return result!=0; }
 
-    // Near an obstacle a part must not move much more than the contact margin within one substep. Contacts are swept
-    // along velocity only, so force motion (over the whole step, divided by n^2 for n substeps) is held to half the
-    // margin. Velocity motion is swept, but one substep can only resolve about a margin of it against many contacts,
-    // so speed motion (over the whole step, divided by n) is held to the margin.
+    // Near an obstacle, contacts are swept along velocity only, so force motion (over the whole step, divided by n^2
+    // for n substeps) is held to half the contact margin to be found in time. Velocity motion is swept, but one substep
+    // resolves only so much approach against many contacts, so speed motion (divided by n) is held to automaticSubstepApproach.
     // Returns the level for this step and the substep count the bounds require.
     std::pair<int,double> chooseSubsteps(double forceMotion,double speedMotion,double margin)
     {
-        const double required=std::max(std::ceil(std::sqrt(forceMotion/(.5*margin))),std::ceil(speedMotion/margin));
+        const double required=std::max(std::ceil(std::sqrt(forceMotion/(.5*margin))),std::ceil(speedMotion/automaticSubstepApproach));
         const int highest=automaticSubstepLevels[std::size(automaticSubstepLevels)-1];
         int level=highest;
         for(int candidate:automaticSubstepLevels) if(candidate>=required) {level=candidate;break;}
