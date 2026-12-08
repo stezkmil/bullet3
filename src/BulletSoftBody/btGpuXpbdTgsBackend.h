@@ -18,8 +18,6 @@ class btGpuXpbdTgsBackend
     void* m_state = nullptr;
     bool m_attempted = false;
     std::string m_error;
-    // Temporary penetration diagnostics; optional export outside the versioned API.
-    const char* (*m_takeDiagnostics)(void*, int) = nullptr;
 #ifdef _WIN32
     HMODULE m_library = nullptr;
 #endif
@@ -65,7 +63,6 @@ public:
             m_error = "Incompatible GPU XPBD TGS backend";
             return false;
         }
-        m_takeDiagnostics = reinterpret_cast<const char* (*)(void*, int)>(GetProcAddress(m_library, "btGpuXpbdTgsTakeDiagnostics"));
         m_state = m_api->create();
         if (!m_state)
         {
@@ -80,13 +77,6 @@ public:
     }
     const btGpuXpbdTgsApi* api() const { return m_api; }
     void* state() const { return m_state; }
-    // Enables diagnostics for the following steps and returns the text collected since the previous call.
-    std::string takeDiagnostics(bool enabled) const
-    {
-        if (!m_state || !m_takeDiagnostics) return {};
-        const char* text = m_takeDiagnostics(m_state, enabled ? 1 : 0);
-        return text ? text : "";
-    }
     std::string error() const
     {
         if (!m_state) return m_error;

@@ -187,7 +187,10 @@ static void testWorld(btScalar metersPerUnit,bool mapped=false,bool disparateMas
         const btScalar effectiveMass=maxMassRatio>0?btMax(masses[i],btScalar(1)/maxMassRatio):masses[i];
         mean+=body.m_nodes[i].m_v*metersPerUnit*effectiveMass;
     }
-    require(std::fabs(double(mean.x()/totalMass-.0025))<2e-6,"GPU settling damps motion with correct units and substep count");
+    // Settling damps once per substep; the earlier forced steps may have raised the automatic substep count.
+    const int settlingSubsteps=world.getGpuXpbdTgsSubstepsUsed();
+    require(settlingSubsteps>=2,"automatic substeps never go below the configured count");
+    require(std::fabs(double(mean.x()/totalMass)-.01*std::pow(1-1000*double(dt)/settlingSubsteps,settlingSubsteps))<2e-6,"GPU settling damps motion with correct units and substep count");
     require(world.setGpuXpbdTgsSettling(nullptr,0,0),"settling can be disabled");
     world.setGpuXpbdTgsSolver(false,metersPerUnit);
     require(body.m_tetraScratches.size()==body.m_tetras.size(),"disabling GPU restores CPU deformation storage");
@@ -872,8 +875,115 @@ static void testCollisionFilterCache()
     world.removeRigidBody(&body);world.removeRigidBody(&replacement);
 }
 
+// A force that moves a node more than half the 0.1 mm contact margin per substep raises the substep count.
+static void testAutomaticSubsteps()
+{
+    btSoftBodyRigidBodyCollisionConfiguration configuration;
+    btCollisionDispatcher dispatcher(&configuration);
+    btDbvtBroadphase broadphase;
+    btDeformableMultiBodyConstraintSolver constraints;
+    btDeformableBodySolver solver;
+    btDeformableMultiBodyDynamicsWorld world(&dispatcher,&broadphase,&constraints,&configuration,&solver);
+    world.setGpuXpbdTgsSolver(true,1,1,4);
+    world.setGravity(btVector3(0,0,0));
+    btVector3 positions[]={btVector3(0,0,0),btVector3(.01,0,0),btVector3(0,.01,0),btVector3(0,0,.01)};
+    btScalar masses[]={1,1,1,1};
+    btSoftBody body(&world.getWorldInfo(),4,positions,masses);
+    body.appendTetra(0,1,2,3);
+    body.initializeDmInverse();body.setFriction(0);body.m_cfg.collisions=0;
+    world.addSoftBody(&body);
+    btDeformableLinearElasticityForce material(1000,1000,0,0);
+    world.addForce(&body,&material);
+    // A static slab above the body, along the push: in reach when its face is 0.5 mm away, out of reach 90 mm away.
+    btBoxShape slabShape(btVector3(.05,.005,.05));
+    btRigidBody slab(0,nullptr,&slabShape);
+    const auto placeSlab=[&](btScalar gap)
+    {
+        slab.setWorldTransform(btTransform(btQuaternion::getIdentity(),btVector3(0,btScalar(.015)+gap,0)));
+        world.updateSingleAabb(&slab);
+    };
+    world.addRigidBody(&slab);
+    placeSlab(btScalar(.09));
+    btAlignedObjectArray<int> selected;for(int i=0;i<4;++i) selected.push_back(i);
+    // 4 kN over four 1 kg nodes moves each 1 mm in a 1 ms step: ceil(sqrt(1/0.05))=5 substeps, snapped to 6.
+    btDeformableNodalForce force(&body,selected,btVector3(4000,0,0));
+    world.addForce(&force);
+    const btScalar dt=.001;
+    require(world.stepSimulation(dt,0)==1&&!world.hasDeformableStepFailed(),"forced step far from obstacles accepted");
+    require(world.getGpuXpbdTgsSubstepsUsed()==1,"a force far from any obstacle needs no extra substeps");
+    world.removeForce(&force);
+    body.setVelocity(btVector3(0,0,0));
+    world.stepSimulation(dt,0);
+    btScalar top=-BT_LARGE_FLOAT;for(int i=0;i<body.m_nodes.size();++i) top=btMax(top,body.m_nodes[i].m_x.y());
+    placeSlab(btScalar(.0005)+top-btScalar(.01));
+    world.addForce(&force);
+    require(world.stepSimulation(dt,0)==1&&!world.hasDeformableStepFailed(),"forced step near an obstacle accepted");
+    require(world.getGpuXpbdTgsSubstepsUsed()==6&&!world.isGpuXpbdTgsSubstepLimitReached(),"force near an obstacle raises substeps to the next level");
+    world.removeForce(&force);
+    body.setVelocity(btVector3(0,0,0));
+    for(int i=0;i<9;++i) world.stepSimulation(dt,0);
+    require(world.getGpuXpbdTgsSubstepsUsed()==6,"substeps stay raised for 9 calm steps");
+    world.stepSimulation(dt,0);
+    require(world.getGpuXpbdTgsSubstepsUsed()==1,"after 10 calm steps substeps drop to what those steps needed");
+    // 0.5 m/s moves 0.5 mm per 1 ms step: five 0.1 mm margins, snapped to 6 substeps, but only with an obstacle in reach.
+    placeSlab(btScalar(.09));
+    body.setVelocity(btVector3(btScalar(.5),0,0));
+    world.stepSimulation(dt,0);
+    require(world.getGpuXpbdTgsSubstepsUsed()==1,"speed far from any obstacle needs no extra substeps");
+    top=-BT_LARGE_FLOAT;for(int i=0;i<body.m_nodes.size();++i) top=btMax(top,body.m_nodes[i].m_x.y());
+    placeSlab(btScalar(.0003)+top-btScalar(.01));
+    body.setVelocity(btVector3(btScalar(.5),0,0));
+    world.stepSimulation(dt,0);
+    require(world.getGpuXpbdTgsSubstepsUsed()==6,"speed near an obstacle raises substeps to the next level");
+    body.setVelocity(btVector3(0,0,0));
+    world.setGpuXpbdTgsSolver(true,1,8,4);
+    world.stepSimulation(dt,0);
+    require(world.getGpuXpbdTgsSubstepsUsed()==8,"configured substeps remain the minimum");
+    btDeformableNodalForce huge(&body,selected,btVector3(4.e7,0,0));
+    world.addForce(&huge);
+    require(world.stepSimulation(dt,0)==1&&!world.hasDeformableStepFailed(),"strongly forced step accepted");
+    require(world.getGpuXpbdTgsSubstepsUsed()==64&&world.isGpuXpbdTgsSubstepLimitReached(),"substeps stop at 64 and report the limit");
+    world.removeForce(&huge);
+    world.removeRigidBody(&slab);
+    world.removeSoftBody(&body);
+}
+
+// A force on one body raises substeps when a body attached to it is near an obstacle, though the forced body is not.
+static void testAutomaticSubstepsThroughAttachments()
+{
+    btSoftBodyRigidBodyCollisionConfiguration configuration;btCollisionDispatcher dispatcher(&configuration);btDbvtBroadphase broadphase;
+    btDeformableMultiBodyConstraintSolver constraints;btDeformableBodySolver solver;
+    btDeformableMultiBodyDynamicsWorld world(&dispatcher,&broadphase,&constraints,&configuration,&solver);
+    world.setGpuXpbdTgsSolver(true,1,1,4);world.setGravity(btVector3(0,0,0));
+    btVector3 positionsA[]={btVector3(0,0,0),btVector3(.01,0,0),btVector3(0,.01,0),btVector3(0,0,.01)};
+    btVector3 positionsB[4];for(int i=0;i<4;++i) positionsB[i]=positionsA[i]+btVector3(0,0,btScalar(.012));
+    btScalar masses[]={1,1,1,1};
+    btSoftBody a(&world.getWorldInfo(),4,positionsA,masses),b(&world.getWorldInfo(),4,positionsB,masses);
+    for(auto* soft:{&a,&b}) {soft->appendTetra(0,1,2,3);soft->initializeDmInverse();soft->setFriction(0);soft->m_cfg.collisions=0;world.addSoftBody(soft);}
+    a.setIgnoreCollisionCheck(&b,true);b.setIgnoreCollisionCheck(&a,true);
+    btDeformableLinearElasticityForce materialA(1000,1000,0,0),materialB(1000,1000,0,0);
+    world.addForce(&a,&materialA);world.addForce(&b,&materialB);
+    // B's top face is 0.5 mm below the slab; A, which carries the force, is 12 mm further away.
+    btBoxShape slabShape(btVector3(.05,.05,.005));
+    btRigidBody slab(0,nullptr,&slabShape);
+    slab.setWorldTransform(btTransform(btQuaternion::getIdentity(),btVector3(0,0,btScalar(.0275))));
+    world.addRigidBody(&slab);
+    btAlignedObjectArray<int> selected;for(int i=0;i<4;++i) selected.push_back(i);
+    btDeformableNodalForce force(&a,selected,btVector3(4000,0,0));world.addForce(&force);
+    const btScalar dt=.001;
+    require(world.stepSimulation(dt,0)==1&&!world.hasDeformableStepFailed(),"unattached forced step accepted");
+    require(world.getGpuXpbdTgsSubstepsUsed()==1,"a force on a body without obstacles in reach needs no extra substeps");
+    require(world.appendDeformableSoftLinks(&a,&b,{{0,0},{1,1},{2,2},{3,3}},1)==4,"soft links created");    require(world.stepSimulation(dt,0)==1&&!world.hasDeformableStepFailed(),"attached forced step accepted");
+    require(world.getGpuXpbdTgsSubstepsUsed()==6,"the attached body's obstacle raises substeps for the forced body");
+    world.removeForce(&force);
+    world.removeRigidBody(&slab);
+    world.removeSoftBody(&b);world.removeSoftBody(&a);
+}
+
 int main()
 {
+    testAutomaticSubsteps();
+    testAutomaticSubstepsThroughAttachments();
     testCollisionFilterCache();
     testMovingToleratedIntersection();
     testToleratedContact(false,false);testToleratedContact(false,true);

@@ -82,12 +82,11 @@ class btDeformableMultiBodyDynamicsWorld : public btMultiBodyDynamicsWorld
     bool m_gpuXpbdTgsReportImpulses = false;
     std::vector<btGpuXpbdTgsWorldContactImpulse> m_gpuXpbdTgsContactImpulses;
     std::string m_gpuXpbdTgsImpulseError;
-    // Temporary penetration diagnostics, collected per step for the host log.
-    bool m_gpuXpbdTgsPenetrationDiagnostics = false;
-    std::string m_gpuXpbdTgsDiagnostics;
 	btScalar m_gpuXpbdTgsKinematicTimeRemaining = 0;
 	btScalar m_gpuXpbdTgsMetersPerUnit = 1;
 	int m_gpuXpbdTgsSubsteps = 16, m_gpuXpbdTgsIterations = 50;
+	int m_gpuXpbdTgsSubstepsUsed = 16;
+	bool m_gpuXpbdTgsSubstepLimitReached = false;
 	int m_gpuXpbdTgsMaterialMode = 0;
 	btScalar m_gpuXpbdTgsMaxMassRatio = 50;
 	std::vector<btGpuXpbdTgsWorldTarget> m_gpuXpbdTgsTargets;
@@ -133,12 +132,13 @@ public:
     void setGpuXpbdTgsImpulseReporting(bool enabled) { m_gpuXpbdTgsReportImpulses=enabled; if(!enabled) m_gpuXpbdTgsContactImpulses.clear(); }
     const std::vector<btGpuXpbdTgsWorldContactImpulse>& getGpuXpbdTgsContactImpulses() const { return m_gpuXpbdTgsContactImpulses; }
     const std::string& getGpuXpbdTgsImpulseError() const { return m_gpuXpbdTgsImpulseError; }
-    // Temporary penetration diagnostics: lines prefixed GPU_PENETRATION, body IDs are collision object indices.
-    void setGpuXpbdTgsPenetrationDiagnostics(bool enabled) { m_gpuXpbdTgsPenetrationDiagnostics = enabled; }
-    std::string takeGpuXpbdTgsDiagnostics() { return std::exchange(m_gpuXpbdTgsDiagnostics, std::string()); }
+    // Substeps of the last GPU step, and whether it needed more than the automatic limit.
+    int getGpuXpbdTgsSubstepsUsed() const { return m_gpuXpbdTgsSubstepsUsed; }
+    bool isGpuXpbdTgsSubstepLimitReached() const { return m_gpuXpbdTgsSubstepLimitReached; }
 	// Extra search range in scene units; negative uses the solver default.
 	void setContactDiscoveryPadding(btScalar padding) { m_contactDiscoveryPadding = padding; }
 	// Positive ratios >= 1 bound nodal mass disparity, as in PhysX; zero preserves raw masses.
+	// substeps is a minimum: each step adds substeps (up to 64) until no part with an obstacle in reach moves more than the contact margin per substep through its speed, or half of it through forces.
 	void setGpuXpbdTgsSolver(bool enabled, btScalar metersPerUnit = 1, int substeps = 16, int iterations = 50, btScalar maxMassRatio = 50, int materialMode = 0);
 	bool setGpuXpbdTgsKinematicTargets(const std::vector<btGpuXpbdTgsWorldTarget>& targets);
 	void clearGpuXpbdTgsKinematicTargets(btSoftBody* body = nullptr);
