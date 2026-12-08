@@ -721,6 +721,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
             { fail("GPU XPBD moving rigid obstacles are not implemented");return; }
     }
     const double margin=double(m_contactDiscoveryPadding>=0?btMax(btScalar(.0001),m_contactDiscoveryPadding*units):btScalar(.1));
+    m_gpuXpbdTgsContactSearch=btScalar(margin)/units;
     appendKey(key,margin);
     if(cache.key!=key)
     {
@@ -1036,6 +1037,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     const auto [automaticSubsteps,requiredSubsteps]=cache.chooseSubsteps(forceMotion,speedMotion,margin);
     m_gpuXpbdTgsSubstepsUsed=std::max(m_gpuXpbdTgsSubsteps,automaticSubsteps);
     m_gpuXpbdTgsSubstepLimitReached=requiredSubsteps>m_gpuXpbdTgsSubstepsUsed;
+    m_gpuXpbdTgsContactSweep=btScalar(speedMotion/m_gpuXpbdTgsSubstepsUsed)/units;
     btGpuXpbdStep config={double(timeStep),m_gpuXpbdTgsSubstepsUsed,{0,0,0},0,0,m_gpuXpbdTgsIterations,0,0,1,m_gpuXpbdTgsMaterialMode};
     if(m_gpuXpbdTgsSettlingBody)
     {

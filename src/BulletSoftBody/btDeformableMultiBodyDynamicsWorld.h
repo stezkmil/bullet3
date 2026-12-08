@@ -87,6 +87,7 @@ class btDeformableMultiBodyDynamicsWorld : public btMultiBodyDynamicsWorld
 	int m_gpuXpbdTgsSubsteps = 16, m_gpuXpbdTgsIterations = 50;
 	int m_gpuXpbdTgsSubstepsUsed = 16;
 	bool m_gpuXpbdTgsSubstepLimitReached = false;
+	btScalar m_gpuXpbdTgsContactSearch = 0, m_gpuXpbdTgsContactSweep = 0;
 	int m_gpuXpbdTgsMaterialMode = 0;
 	btScalar m_gpuXpbdTgsMaxMassRatio = 50;
 	std::vector<btGpuXpbdTgsWorldTarget> m_gpuXpbdTgsTargets;
@@ -135,6 +136,10 @@ public:
     // Substeps of the last GPU step, and whether it needed more than the automatic limit.
     int getGpuXpbdTgsSubstepsUsed() const { return m_gpuXpbdTgsSubstepsUsed; }
     bool isGpuXpbdTgsSubstepLimitReached() const { return m_gpuXpbdTgsSubstepLimitReached; }
+    // Contact search range of the last GPU step in scene units, the padding or its default resolved.
+    btScalar getGpuXpbdTgsContactSearch() const { return m_gpuXpbdTgsContactSearch; }
+    // Widest velocity sweep per substep that the search adds for a part with an obstacle in reach, in scene units.
+    btScalar getGpuXpbdTgsContactSweep() const { return m_gpuXpbdTgsContactSweep; }
 	// Extra search range in scene units; negative uses the solver default.
 	void setContactDiscoveryPadding(btScalar padding) { m_contactDiscoveryPadding = padding; }
 	// Positive ratios >= 1 bound nodal mass disparity, as in PhysX; zero preserves raw masses.
