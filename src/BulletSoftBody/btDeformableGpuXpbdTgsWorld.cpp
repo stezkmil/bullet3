@@ -40,6 +40,13 @@ double gpuDampingRate(btScalar damping, btScalar timeStep)
     const double perStep=-std::log(1.e-6)/double(timeStep);
     return damping>=1?perStep:std::min(perStep,-std::log(1-double(damping)));
 }
+// Soft drag scales velocity by (1 - drag) once per step, as btDeformableBodySolver::predictDeformableMotion does.
+double gpuDragRate(btScalar drag, btScalar timeStep)
+{
+    if(!(drag>0)) return 0;
+    const double perStep=-std::log(1.e-6)/double(timeStep);
+    return drag>=1?perStep:std::min(perStep,-std::log(1-double(drag))/double(timeStep));
+}
 template<class T> void appendKey(std::vector<unsigned char>& key, const T& value)
 {
     const auto* bytes=reinterpret_cast<const unsigned char*>(&value);
@@ -570,8 +577,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
             if(body->m_nodes[n].m_im>0) minInverseMass=btMin(minInverseMass,body->m_nodes[n].m_im);
         // PhysX setMass raises the lightest nodal masses without renormalizing the total.
         const btScalar maxInverseMass=m_gpuXpbdTgsMaxMassRatio>0?minInverseMass*m_gpuXpbdTgsMaxMassRatio:SIMD_INFINITY;
-        // kDP in [0,1] follows btRigidBody's damping convention.
-        const double velocityDamping=gpuDampingRate(body->m_cfg.kDP,timeStep);
+        const double velocityDamping=gpuDragRate(body->m_cfg.drag,timeStep);
         for(int n=0;n<body->m_nodes.size();++n)
         {
             const auto& node=body->m_nodes[n];const btScalar inv=(node.m_frozen>0||body->isStaticObject())?0:btMin(node.m_im,maxInverseMass);
