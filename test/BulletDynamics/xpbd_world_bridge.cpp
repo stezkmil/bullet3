@@ -82,7 +82,7 @@ struct State
         return 1;
     }
 };
-void* create(){return new State;}
+void* create(int){return new State;}
 void destroy(void* state){delete static_cast<State*>(state);}
 const char* error(void* state){return state?static_cast<State*>(state)->error.c_str():"World bridge creation failed";}
 int upload(void* value,int count,const btGpuXpbdNode* nodes,int tetCount,const btGpuXpbdTet* tets)

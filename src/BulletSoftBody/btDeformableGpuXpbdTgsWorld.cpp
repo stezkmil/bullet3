@@ -456,6 +456,13 @@ void btDeformableMultiBodyDynamicsWorld::setGpuXpbdTgsSolver(bool enabled,btScal
     m_gpuXpbdTgsMaterialMode=materialMode;
 }
 
+void btDeformableMultiBodyDynamicsWorld::setGpuXpbdTgsDevice(int device)
+{
+    if(m_gpuXpbdTgsDevice==device) return;
+    m_gpuXpbdTgsDevice=device;m_gpuXpbdTgsDeviceUsed=-1;
+    m_gpuXpbdTgsWorld.reset();m_gpuXpbdTgsError.clear();m_deformableStepFailed=false;
+}
+
 void btDeformableMultiBodyDynamicsWorld::clearGpuXpbdTgsContacts()
 {
     if(m_gpuXpbdTgsWorld) m_gpuXpbdTgsWorld->clearContacts();
@@ -501,8 +508,9 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     if(progress.callback) progress.callback(progress.user,50);
     if(!m_gpuXpbdTgsWorld) m_gpuXpbdTgsWorld=std::make_shared<btDeformableGpuXpbdTgsWorld>();
     auto& cache=*m_gpuXpbdTgsWorld;
-    if(!cache.backend.ready()) { fail(cache.backend.error());return; }
+    if(!cache.backend.ready(m_gpuXpbdTgsDevice)) { fail(cache.backend.error());return; }
     const auto* api=cache.backend.api();void* state=cache.backend.state();
+    m_gpuXpbdTgsDeviceUsed=api->device(state);
     api->setGraphProgressCallback(state,m_gpuXpbdTgsGraphProgressUser,initializing?nullptr:m_gpuXpbdTgsGraphProgressCallback);
     cache.dispatcher=getDispatcher();
     const bool callbacks=getDispatcher()->reportToleratedContacts||queryOnly||m_internalPreTickCallback||m_internalPostDiscreteCollisionDetectionTickCallback||m_internalTickCallback||m_solverCallback||m_actions.size();

@@ -32,7 +32,8 @@ public:
         if (m_library) FreeLibrary(m_library);
 #endif
     }
-    bool ready()
+    // device is the CUDA device ordinal; it is used only by the first call.
+    bool ready(int device = 0)
     {
         if (m_attempted) return m_state != nullptr;
         m_attempted = true;
@@ -57,13 +58,13 @@ public:
         m_api = get ? get(BT_GPU_XPBD_ABI_VERSION) : nullptr;
         if (!m_api || !m_api->create || !m_api->destroy || !m_api->upload || !m_api->forces || !m_api->step ||
             !m_api->download || !m_api->error || !m_api->surface || !m_api->surfacePositions || !m_api->embed || !m_api->targets || !m_api->disabledPairs || !m_api->updateNodes || !m_api->friction || !m_api->springs ||
-            !m_api->rigids || !m_api->downloadRigids || !m_api->attachments || !m_api->updateRigids || !m_api->joints || !m_api->selfCollision || !m_api->contacts || !m_api->downloadContacts || !m_api->enableContactImpulses || !m_api->contactImpulses || !m_api->setGraphProgressCallback || !m_api->bodyFilters)
+            !m_api->rigids || !m_api->downloadRigids || !m_api->attachments || !m_api->updateRigids || !m_api->joints || !m_api->selfCollision || !m_api->contacts || !m_api->downloadContacts || !m_api->enableContactImpulses || !m_api->contactImpulses || !m_api->setGraphProgressCallback || !m_api->bodyFilters || !m_api->device)
         {
             m_api = nullptr;
             m_error = "Incompatible GPU XPBD TGS backend";
             return false;
         }
-        m_state = m_api->create();
+        m_state = m_api->create(device);
         if (!m_state)
         {
             const char* message = m_api->error(nullptr);

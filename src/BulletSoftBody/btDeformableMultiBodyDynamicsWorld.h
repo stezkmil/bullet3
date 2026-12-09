@@ -89,6 +89,7 @@ class btDeformableMultiBodyDynamicsWorld : public btMultiBodyDynamicsWorld
 	bool m_gpuXpbdTgsSubstepLimitReached = false;
 	btScalar m_gpuXpbdTgsContactSearch = 0, m_gpuXpbdTgsContactSweep = 0;
 	int m_gpuXpbdTgsMaterialMode = 0;
+	int m_gpuXpbdTgsDevice = 0, m_gpuXpbdTgsDeviceUsed = -1;
 	btScalar m_gpuXpbdTgsMaxMassRatio = 50;
 	std::vector<btGpuXpbdTgsWorldTarget> m_gpuXpbdTgsTargets;
 	std::vector<btDeformableSoftLink> m_deformableSoftLinks;
@@ -145,6 +146,11 @@ public:
 	// Positive ratios >= 1 bound nodal mass disparity, as in PhysX; zero preserves raw masses.
 	// substeps is a minimum: each step adds substeps (up to 64) until no part with an obstacle in reach moves more than 0.1 mm per substep through its speed, or half the contact margin through forces.
 	void setGpuXpbdTgsSolver(bool enabled, btScalar metersPerUnit = 1, int substeps = 16, int iterations = 50, btScalar maxMassRatio = 50, int materialMode = 0);
+	// CUDA device ordinal of the GPU solver. A change recreates the solver on the next step.
+	// A device that does not exist falls back to device 0; getGpuXpbdTgsDeviceUsed reports it (-1 before the first GPU step).
+	void setGpuXpbdTgsDevice(int device);
+	int getGpuXpbdTgsDevice() const { return m_gpuXpbdTgsDevice; }
+	int getGpuXpbdTgsDeviceUsed() const { return m_gpuXpbdTgsDeviceUsed; }
 	bool setGpuXpbdTgsKinematicTargets(const std::vector<btGpuXpbdTgsWorldTarget>& targets);
 	void clearGpuXpbdTgsKinematicTargets(btSoftBody* body = nullptr);
 	// Links each (nodeA, nodeB) pair at the current node positions, keeping their present offset.

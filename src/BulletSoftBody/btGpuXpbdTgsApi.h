@@ -1,9 +1,9 @@
 #ifndef BT_GPU_XPBD_TGS_API_H
 #define BT_GPU_XPBD_TGS_API_H
 
-// ABI 15 adds compact per-body broadphase group/mask filtering.
+// ABI 16 selects the CUDA device in create and reports the one in use.
 // POD boundary independent of Bullet's float/double scalar configuration.
-constexpr int BT_GPU_XPBD_ABI_VERSION = 15;
+constexpr int BT_GPU_XPBD_ABI_VERSION = 16;
 struct btGpuXpbdVec { double x, y, z; };
 struct btGpuXpbdNode
 {
@@ -96,7 +96,7 @@ struct btGpuXpbdJoint
 };
 struct btGpuXpbdTgsApi
 {
-    void* (*create)();
+    void* (*create)(int device); // CUDA device ordinal.
     void (*destroy)(void*);
     int (*upload)(void*, int, const btGpuXpbdNode*, int, const btGpuXpbdTet*);
     int (*forces)(void*, int, const btGpuXpbdVec*);
@@ -138,6 +138,8 @@ struct btGpuXpbdTgsApi
     void (*setGraphProgressCallback)(void*, void*, void (*)(void*, int));
     // Body-ID indexed group/mask table. Empty table preserves unrestricted legacy filtering.
     int (*bodyFilters)(void*, int, const btGpuXpbdBodyFilter*);
+    // CUDA device ordinal in use; create falls back to device 0 when the requested one does not exist.
+    int (*device)(void*);
 };
 static_assert(sizeof(btGpuXpbdRigid)==200 && sizeof(btGpuXpbdEndpoint)==80 && sizeof(btGpuXpbdAttachment)==168, "Rigid GPU ABI mismatch");
 using btGpuXpbdTgsGetApi = const btGpuXpbdTgsApi* (*)(int);

@@ -16,6 +16,8 @@ namespace
 {
 struct State
 {
+    CUdevice device=0;
+    int ordinal=0;
     CUcontext context=nullptr;
     CUmodule module=nullptr;
     CUstream stream=nullptr;
@@ -204,14 +206,23 @@ void destroy(void* value)
     if(s.context)
     {
         { Current current(s);if(current.valid) { s.clear();if(s.module) cuModuleUnload(s.module);if(s.stream) cuStreamDestroy(s.stream); } }
-        cuDevicePrimaryCtxRelease(0);
+        cuDevicePrimaryCtxRelease(s.device);
     }
     delete &s;
 }
-void* create()
+void* create(int ordinal)
 {
     auto* s=new State;
-    if(s->check(cuInit(0)) && s->check(cuDevicePrimaryCtxRetain(&s->context,0)))
+    int deviceCount=0;
+    bool deviceFound=s->check(cuInit(0)) && s->check(cuDeviceGetCount(&deviceCount));
+    if(deviceFound && (ordinal<0||deviceCount==0))
+    {
+        s->error=ordinal<0?"Invalid CUDA device "+std::to_string(ordinal):std::string("No CUDA device available");
+        deviceFound=false;
+    }
+    // A missing device falls back to the first one; device() reports the one in use.
+    s->ordinal=ordinal<deviceCount?ordinal:0;
+    if(deviceFound && s->check(cuDeviceGet(&s->device,s->ordinal)) && s->check(cuDevicePrimaryCtxRetain(&s->context,s->device)))
     {
         Current current(*s);
         const char* ptx=xpbdPtx;
@@ -1217,6 +1228,7 @@ int download(void* value,int count,gpu::btGpuXpbdNode* nodes)
     if(count!=s.count||!nodes) { s.error="Download count mismatch";return 0; }
     return s.check(cuMemcpyDtoH(nodes,s.nodes,count*sizeof(*nodes)));
 }
+int device(void* value) { return static_cast<State*>(value)->ordinal; }
 const char* error(void* value) { return value?static_cast<State*>(value)->error.c_str():creationError.c_str(); }
 int contacts(void* value,int pairCount,const gpu::btGpuXpbdNotificationPair* pairs,int* outputCount)
 {
@@ -1336,7 +1348,7 @@ void setGraphProgressCallback(void* value,void* user,void (*callback)(void*,int)
     auto& s=*static_cast<State*>(value);
     s.graphProgressUser=user;s.graphProgressCallback=callback;
 }
-const gpu::btGpuXpbdTgsApi api={create,destroy,upload,forces,step,download,error,surface,surfacePositions,embed,targets,disabledPairs,updateNodes,friction,springs,rigids,downloadRigids,attachments,updateRigids,joints,selfCollision,contacts,downloadContacts,enableContactImpulses,contactImpulses,setGraphProgressCallback,bodyFilters};
+const gpu::btGpuXpbdTgsApi api={create,destroy,upload,forces,step,download,error,surface,surfacePositions,embed,targets,disabledPairs,updateNodes,friction,springs,rigids,downloadRigids,attachments,updateRigids,joints,selfCollision,contacts,downloadContacts,enableContactImpulses,contactImpulses,setGraphProgressCallback,bodyFilters,device};
 }
 const gpu::btGpuXpbdTgsApi* gpuApi()
 {
