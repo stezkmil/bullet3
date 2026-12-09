@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 #ifdef XPBD_TEST_RUNTIME_LOADER
 #include "btGpuXpbdTgsBackend.h"
@@ -710,10 +711,13 @@ int main()
     require(btGetGpuXpbdTgsApi(5)==nullptr,"reject previous float ABI");
     require(btGetGpuXpbdTgsApi(13)==nullptr,"reject backend ABI without graph progress callback");
     require(btGetGpuXpbdTgsApi(15)==nullptr,"reject backend ABI without device selection");
+    require(btGetGpuXpbdTgsApi(16)==nullptr,"reject backend ABI without device description");
     require(btGetGpuXpbdTgsApi(BT_GPU_XPBD_ABI_VERSION)->create(-1)==nullptr,"reject negative device ordinal");
     {
         const auto* fallbackApi=btGetGpuXpbdTgsApi(BT_GPU_XPBD_ABI_VERSION);void* fallback=fallbackApi->create(1<<20);
         require(fallback&&fallbackApi->device(fallback)==0,"missing device falls back to device 0");
+        require(std::string(fallbackApi->devices(fallback)).find("0 = ")!=std::string::npos&&
+                std::string(fallbackApi->devices(fallback)).find("[in use]")!=std::string::npos,"device description marks the device in use");
         fallbackApi->destroy(fallback);
     }
     const auto* api=btGetGpuXpbdTgsApi(BT_GPU_XPBD_ABI_VERSION);void* world=api->create(0);

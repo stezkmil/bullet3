@@ -96,7 +96,7 @@ class btDeformableMultiBodyDynamicsWorld : public btMultiBodyDynamicsWorld
 	btSoftBody* m_gpuXpbdTgsSettlingBody = nullptr;
 	btScalar m_gpuXpbdTgsSettlingSpeed = 0, m_gpuXpbdTgsSettlingDamping = 0;
 	std::shared_ptr<btDeformableGpuXpbdTgsWorld> m_gpuXpbdTgsWorld;
-	std::string m_gpuXpbdTgsError;
+	std::string m_gpuXpbdTgsError, m_gpuXpbdTgsDevices;
 	void gpuXpbdTgsSingleStepSimulation(btScalar timeStep,bool queryOnly=false);
 	void clearGpuXpbdTgsContacts();
 
@@ -151,6 +151,8 @@ public:
 	void setGpuXpbdTgsDevice(int device);
 	int getGpuXpbdTgsDevice() const { return m_gpuXpbdTgsDevice; }
 	int getGpuXpbdTgsDeviceUsed() const { return m_gpuXpbdTgsDeviceUsed; }
+	// CUDA devices seen by the last backend start and the one in use; empty before it.
+	const std::string& getGpuXpbdTgsDevices() const { return m_gpuXpbdTgsDevices; }
 	bool setGpuXpbdTgsKinematicTargets(const std::vector<btGpuXpbdTgsWorldTarget>& targets);
 	void clearGpuXpbdTgsKinematicTargets(btSoftBody* body = nullptr);
 	// Links each (nodeA, nodeB) pair at the current node positions, keeping their present offset.

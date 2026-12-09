@@ -1,6 +1,6 @@
 #pragma once
 
-// Internal FP32 storage; the public Bullet API remains ABI 16 with FP64 PODs.
+// Internal FP32 storage; the public Bullet API remains ABI 17 with FP64 PODs.
 namespace gpu
 {
 struct btGpuXpbdVec { float x, y, z; };
@@ -139,6 +139,7 @@ struct btGpuXpbdTgsApi
     // Body-ID indexed group/mask table. Empty table preserves unrestricted legacy filtering.
     int (*bodyFilters)(void*, int, const btGpuXpbdBodyFilter*);
     int (*device)(void*);
+    const char* (*devices)(void*);
 };
 
 }

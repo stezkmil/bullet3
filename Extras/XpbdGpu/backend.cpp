@@ -18,6 +18,7 @@ struct State
 {
     CUdevice device=0;
     int ordinal=0;
+    std::string devices;
     CUcontext context=nullptr;
     CUmodule module=nullptr;
     CUstream stream=nullptr;
@@ -193,7 +194,24 @@ struct State
         return !n || check(cuLaunchKernel(f,(n+127)/128,1,1,128,1,1,0,stream,args,nullptr));
     }
 };
-thread_local std::string creationError;
+thread_local std::string creationError,creationDevices;
+// Lists devices with the PCI location Task Manager shows, since CUDA orders them fastest first.
+std::string describeDevices(int count,int used)
+{
+    std::string text=std::to_string(count)+" CUDA device"+(count==1?"":"s");
+    for(int i=0;i<count;++i)
+    {
+        CUdevice device=0;char name[256]={};int bus=-1,slot=-1;size_t memory=0;
+        if(cuDeviceGet(&device,i)!=CUDA_SUCCESS) continue;
+        cuDeviceGetName(name,sizeof(name),device);cuDeviceTotalMem(&memory,device);
+        cuDeviceGetAttribute(&bus,CU_DEVICE_ATTRIBUTE_PCI_BUS_ID,device);cuDeviceGetAttribute(&slot,CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID,device);
+        text+=(i?"; ":": ")+std::to_string(i)+" = "+name+" (PCI bus "+std::to_string(bus)+", device "+std::to_string(slot)+", "+std::to_string(memory>>20)+" MB)";
+        if(i==used) text+=" [in use]";
+    }
+    for(const char* variable:{"CUDA_VISIBLE_DEVICES","CUDA_DEVICE_ORDER"})
+        if(const char* value=std::getenv(variable)) text+=std::string("; ")+variable+"="+value;
+    return text;
+}
 struct Current
 {
     State& s;bool valid;
@@ -222,6 +240,7 @@ void* create(int ordinal)
     }
     // A missing device falls back to the first one; device() reports the one in use.
     s->ordinal=ordinal<deviceCount?ordinal:0;
+    if(deviceFound) s->devices=describeDevices(deviceCount,s->ordinal);
     if(deviceFound && s->check(cuDeviceGet(&s->device,s->ordinal)) && s->check(cuDevicePrimaryCtxRetain(&s->context,s->device)))
     {
         Current current(*s);
@@ -273,7 +292,7 @@ void* create(int ordinal)
            s->check(cuModuleGetFunction(&s->drive,s->module,"drive")) &&
            s->check(cuModuleGetFunction(&s->releaseDrive,s->module,"releaseDrive"))) return s;
     }
-    creationError=s->error;destroy(s);return nullptr;
+    creationError=s->error;creationDevices=s->devices;destroy(s);return nullptr;
 }
 bool finite(gpu::btGpuXpbdVec v) { return std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.z); }
 bool sameVector(gpu::btGpuXpbdVec a,gpu::btGpuXpbdVec b) { return a.x==b.x&&a.y==b.y&&a.z==b.z; }
@@ -1229,6 +1248,7 @@ int download(void* value,int count,gpu::btGpuXpbdNode* nodes)
     return s.check(cuMemcpyDtoH(nodes,s.nodes,count*sizeof(*nodes)));
 }
 int device(void* value) { return static_cast<State*>(value)->ordinal; }
+const char* devices(void* value) { return value?static_cast<State*>(value)->devices.c_str():creationDevices.c_str(); }
 const char* error(void* value) { return value?static_cast<State*>(value)->error.c_str():creationError.c_str(); }
 int contacts(void* value,int pairCount,const gpu::btGpuXpbdNotificationPair* pairs,int* outputCount)
 {
@@ -1348,7 +1368,7 @@ void setGraphProgressCallback(void* value,void* user,void (*callback)(void*,int)
     auto& s=*static_cast<State*>(value);
     s.graphProgressUser=user;s.graphProgressCallback=callback;
 }
-const gpu::btGpuXpbdTgsApi api={create,destroy,upload,forces,step,download,error,surface,surfacePositions,embed,targets,disabledPairs,updateNodes,friction,springs,rigids,downloadRigids,attachments,updateRigids,joints,selfCollision,contacts,downloadContacts,enableContactImpulses,contactImpulses,setGraphProgressCallback,bodyFilters,device};
+const gpu::btGpuXpbdTgsApi api={create,destroy,upload,forces,step,download,error,surface,surfacePositions,embed,targets,disabledPairs,updateNodes,friction,springs,rigids,downloadRigids,attachments,updateRigids,joints,selfCollision,contacts,downloadContacts,enableContactImpulses,contactImpulses,setGraphProgressCallback,bodyFilters,device,devices};
 }
 const gpu::btGpuXpbdTgsApi* gpuApi()
 {

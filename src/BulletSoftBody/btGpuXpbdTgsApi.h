@@ -1,9 +1,9 @@
 #ifndef BT_GPU_XPBD_TGS_API_H
 #define BT_GPU_XPBD_TGS_API_H
 
-// ABI 16 selects the CUDA device in create and reports the one in use.
+// ABI 17 describes the CUDA devices and the one in use.
 // POD boundary independent of Bullet's float/double scalar configuration.
-constexpr int BT_GPU_XPBD_ABI_VERSION = 16;
+constexpr int BT_GPU_XPBD_ABI_VERSION = 17;
 struct btGpuXpbdVec { double x, y, z; };
 struct btGpuXpbdNode
 {
@@ -140,6 +140,8 @@ struct btGpuXpbdTgsApi
     int (*bodyFilters)(void*, int, const btGpuXpbdBodyFilter*);
     // CUDA device ordinal in use; create falls back to device 0 when the requested one does not exist.
     int (*device)(void*);
+    // CUDA devices with their PCI location and the one in use; null describes the last failed create.
+    const char* (*devices)(void*);
 };
 static_assert(sizeof(btGpuXpbdRigid)==200 && sizeof(btGpuXpbdEndpoint)==80 && sizeof(btGpuXpbdAttachment)==168, "Rigid GPU ABI mismatch");
 using btGpuXpbdTgsGetApi = const btGpuXpbdTgsApi* (*)(int);

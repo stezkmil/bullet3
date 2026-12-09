@@ -508,7 +508,9 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     if(progress.callback) progress.callback(progress.user,50);
     if(!m_gpuXpbdTgsWorld) m_gpuXpbdTgsWorld=std::make_shared<btDeformableGpuXpbdTgsWorld>();
     auto& cache=*m_gpuXpbdTgsWorld;
-    if(!cache.backend.ready(m_gpuXpbdTgsDevice)) { fail(cache.backend.error());return; }
+    const bool backendReady=cache.backend.ready(m_gpuXpbdTgsDevice);
+    m_gpuXpbdTgsDevices=cache.backend.devices();
+    if(!backendReady) { fail(cache.backend.error());return; }
     const auto* api=cache.backend.api();void* state=cache.backend.state();
     m_gpuXpbdTgsDeviceUsed=api->device(state);
     api->setGraphProgressCallback(state,m_gpuXpbdTgsGraphProgressUser,initializing?nullptr:m_gpuXpbdTgsGraphProgressCallback);

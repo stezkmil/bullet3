@@ -17,7 +17,7 @@ class btGpuXpbdTgsBackend
     const btGpuXpbdTgsApi* m_api = nullptr;
     void* m_state = nullptr;
     bool m_attempted = false;
-    std::string m_error;
+    std::string m_error, m_devices;
 #ifdef _WIN32
     HMODULE m_library = nullptr;
 #endif
@@ -58,7 +58,7 @@ public:
         m_api = get ? get(BT_GPU_XPBD_ABI_VERSION) : nullptr;
         if (!m_api || !m_api->create || !m_api->destroy || !m_api->upload || !m_api->forces || !m_api->step ||
             !m_api->download || !m_api->error || !m_api->surface || !m_api->surfacePositions || !m_api->embed || !m_api->targets || !m_api->disabledPairs || !m_api->updateNodes || !m_api->friction || !m_api->springs ||
-            !m_api->rigids || !m_api->downloadRigids || !m_api->attachments || !m_api->updateRigids || !m_api->joints || !m_api->selfCollision || !m_api->contacts || !m_api->downloadContacts || !m_api->enableContactImpulses || !m_api->contactImpulses || !m_api->setGraphProgressCallback || !m_api->bodyFilters || !m_api->device)
+            !m_api->rigids || !m_api->downloadRigids || !m_api->attachments || !m_api->updateRigids || !m_api->joints || !m_api->selfCollision || !m_api->contacts || !m_api->downloadContacts || !m_api->enableContactImpulses || !m_api->contactImpulses || !m_api->setGraphProgressCallback || !m_api->bodyFilters || !m_api->device || !m_api->devices)
         {
             m_api = nullptr;
             m_error = "Incompatible GPU XPBD TGS backend";
@@ -69,7 +69,11 @@ public:
         {
             const char* message = m_api->error(nullptr);
             m_error = message ? message : "GPU XPBD TGS context creation failed";
+            const char* devices = m_api->devices(nullptr);
+            m_devices = devices ? devices : "";
         }
+        else
+            m_devices = m_api->devices(m_state);
         return m_state != nullptr;
 #else
         m_error = "GPU XPBD TGS currently requires Windows";
@@ -78,6 +82,8 @@ public:
     }
     const btGpuXpbdTgsApi* api() const { return m_api; }
     void* state() const { return m_state; }
+    // Description of the CUDA devices from the last create; empty before it or without a driver.
+    const std::string& devices() const { return m_devices; }
     std::string error() const
     {
         if (!m_state) return m_error;
