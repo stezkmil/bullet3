@@ -518,6 +518,7 @@ void btSoftBody::appendTetra(int model, Material* mat)
 		t.m_material = mat ? mat : m_materials[0];
 	}
 	m_tetras.push_back(t);
+	++m_tetraRevision;
 }
 
 //
@@ -3631,6 +3632,7 @@ void btSoftBody::setCacheBarycenter(bool cacheBarycenter)
 
 void btSoftBody::initializeDmInverse()
 {
+	++m_tetraRevision;
 	btScalar unit_simplex_measure = 1. / 6.;
 
 	for (int i = 0; i < m_tetras.size(); ++i)

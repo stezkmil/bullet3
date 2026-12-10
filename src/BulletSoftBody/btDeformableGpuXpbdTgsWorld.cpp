@@ -103,6 +103,15 @@ struct btDeformableGpuXpbdTgsWorld
     ~btDeformableGpuXpbdTgsWorld(){clearContacts();}
     std::vector<unsigned char> key;
     std::vector<btGpuXpbdNode> accepted;
+    // Per-step inputs keep their capacity between steps.
+    std::vector<btGpuXpbdNode> nodes;
+    std::vector<btGpuXpbdVec> forces,nodeMotion;
+    std::vector<btVector3> external;
+    std::vector<double> inverseMasses;
+    std::vector<unsigned char> nextKey;
+    std::vector<btRigidBody*> nextRigidBodies;
+    std::vector<btGpuXpbdRigid> nextRigidStates;
+    std::vector<btGpuXpbdAttachment> nextAttachments;
     std::vector<btGpuXpbdDisabledPair> disabled;
     std::vector<btGpuXpbdNotificationPair> notifications;
     std::vector<std::uint64_t> filterKey;
@@ -519,10 +528,16 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     for(int phase=callbacks?0:1;phase<2;++phase)
     {
     std::vector<btSoftBody*> bodies;std::vector<int> offsets,owners;
-    std::vector<btGpuXpbdNode> nodes;std::vector<btGpuXpbdTet> tets;std::vector<btGpuXpbdVec> forces;
+    std::vector<const btDeformableLinearElasticityForce*> materials;
+    auto& nodes=cache.nodes;auto& forces=cache.forces;nodes.clear();forces.clear();
     std::vector<btGpuXpbdSpring> springs;
     std::vector<int> selfBodies;
-    std::vector<unsigned char> key;appendKey(key,units);
+    auto& key=cache.nextKey;key.clear();appendKey(key,units);
+    {
+        size_t total=0;
+        for(int b=0;b<m_softBodies.size();++b) total+=size_t(m_softBodies[b]->m_nodes.size());
+        nodes.reserve(total);forces.reserve(total);
+    }
     for(int b=0;b<m_softBodies.size();++b)
     {
         auto* body=m_softBodies[b];
@@ -538,7 +553,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         if(body->hasContactResponse()&&(body->m_cfg.collisions&btSoftBody::fCollision::CL_SELF)) selfBodies.push_back(owner);
         const int offset=int(nodes.size());bodies.push_back(body);offsets.push_back(offset);owners.push_back(owner);
         btDeformableLinearElasticityForce* material=nullptr;
-        std::vector<btVector3> external(body->m_nodes.size(),btVector3(0,0,0));
+        auto& external=cache.external;external.assign(body->m_nodes.size(),btVector3(0,0,0));
         auto& objective=*m_deformableBodySolver->m_objective;
         for(int f=0;f<objective.m_lf.size();++f)
         {
@@ -596,18 +611,14 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
             forces.push_back(gpuVector(external[n]+node.m_f+gravity,units));
         }
         appendKey(key,body);appendKey(key,body->m_nodes.size());appendKey(key,body->getCollisionShapeVertexToSimTetra());
-        for(int i=0;i<body->m_tetras.size();++i)
-        {
-            const auto& source=body->m_tetras[i];btGpuXpbdTet tet{};
-            for(int j=0;j<4;++j) tet.nodes[j]=offset+int(source.m_n[j]-&body->m_nodes[0]);
-            for(int c=0;c<3;++c) for(int r=0;r<3;++r) tet.inverseRest[3*c+r]=double(source.m_Dm_inverse[r][c]/units);
-            tet.volume=double(source.m_element_measure*units*units*units);
-            tet.young=double(mu*(3*lambda+2*mu)/((lambda+mu)*units));tet.poisson=double(lambda/(2*(lambda+mu)));
-            tet.damping=double(material->m_damping_beta);tets.push_back(tet);appendKey(key,tet);
-        }
+        // Tetrahedra are read only when the key changes: the revision covers their connectivity and rest shape.
+        appendKey(key,body->m_tetras.size());appendKey(key,body->m_tetraRevision);
+        appendKey(key,mu);appendKey(key,lambda);appendKey(key,material->m_damping_beta);
+        materials.push_back(material);
     }
-    std::vector<btRigidBody*> rigidBodies;
-    std::vector<btGpuXpbdRigid> rigidStates;
+    auto& rigidBodies=cache.nextRigidBodies;auto& rigidStates=cache.nextRigidStates;
+    rigidBodies.clear();rigidStates.clear();
+    rigidBodies.reserve(m_collisionObjects.size());rigidStates.reserve(m_collisionObjects.size());
     std::map<const btRigidBody*,int> rigidIds;
     for(int i=0;i<m_collisionObjects.size();++i)
     {
@@ -678,7 +689,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         joints.push_back(joint);
     }
     if(nodes.empty()) {nodes.push_back({{0,0,0},0,{0,0,0},0});forces.push_back({0,0,0});}
-    std::vector<btGpuXpbdAttachment> attachments;
+    auto& attachments=cache.nextAttachments;attachments.clear();
     for(int b=0;b<int(bodies.size());++b) for(int a=0;a<bodies[b]->m_deformableAnchors.size();++a)
     {
         const auto& source=bodies[b]->m_deformableAnchors[a];
@@ -723,8 +734,8 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         targets.push_back({offsets[found-bodies.begin()]+target.node,gpuVector(target.position-cache.origin,units)});
     }
     std::sort(targets.begin(),targets.end(),[](const auto& a,const auto& b){return a.node<b.node;});
-    std::vector<double> inverseMasses;inverseMasses.reserve(nodes.size());
-    for(const auto& node:nodes) inverseMasses.push_back(node.inverseMass);
+    auto& inverseMasses=cache.inverseMasses;inverseMasses.resize(nodes.size());
+    for(size_t n=0;n<nodes.size();++n) inverseMasses[n]=nodes[n].inverseMass;
     std::vector<double> friction;
     for(int i=0;i<m_collisionObjects.size();++i)
     {
@@ -771,6 +782,26 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
                 }
             }
         }
+        std::vector<btGpuXpbdTet> tets;
+        {
+            size_t total=0;
+            for(auto* body:bodies) total+=size_t(body->m_tetras.size());
+            tets.reserve(total);
+        }
+        for(int b=0;b<int(bodies.size());++b)
+        {
+            const auto* body=bodies[b];const auto* material=materials[b];
+            const btScalar mu=material->m_mu,lambda=material->m_lambda;
+            for(int i=0;i<body->m_tetras.size();++i)
+            {
+                const auto& source=body->m_tetras[i];btGpuXpbdTet tet{};
+                for(int j=0;j<4;++j) tet.nodes[j]=offsets[b]+int(source.m_n[j]-&body->m_nodes[0]);
+                for(int c=0;c<3;++c) for(int r=0;r<3;++r) tet.inverseRest[3*c+r]=double(source.m_Dm_inverse[r][c]/units);
+                tet.volume=double(source.m_element_measure*units*units*units);
+                tet.young=double(mu*(3*lambda+2*mu)/((lambda+mu)*units));tet.poisson=double(lambda/(2*(lambda+mu)));
+                tet.damping=double(material->m_damping_beta);tets.push_back(tet);
+            }
+        }
         if(!cache.checked(api->upload(state,int(rest.size()),rest.data(),int(tets.size()),tets.data()))||
            !cache.checked(api->updateNodes(state,int(nodes.size()),nodes.data()))) { fail(cache.error);return; }
         if(!cache.checked(api->rigids(state,int(rigidStates.size()),rigidStates.data()))) {fail(cache.error);return;}
@@ -804,7 +835,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         if(!cache.triangles.empty()&&!cache.checked(api->surface(state,int(cache.vertices.size()),cache.vertices.data(),int(cache.triangles.size()),cache.triangles.data(),margin,0)))
             { fail(cache.error);return; }
         if(!cache.checked(api->friction(state,int(friction.size()),friction.data()))) { fail(cache.error);return; }
-        cache.key=key;cache.accepted=nodes;
+        cache.key.swap(key);cache.accepted=nodes;
     }
     else if(cache.accepted.size()!=nodes.size()||std::memcmp(nodes.data(),cache.accepted.data(),nodes.size()*sizeof(nodes[0]))!=0)
     {
@@ -947,7 +978,7 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     // Speed and forces (gravity included) and mouse springs move parts. That only matters for a part with an obstacle
     // within its reach this step, or, for self-collision, for motion of its nodes relative to each other.
     const double stepSquared=double(timeStep)*double(timeStep);
-    std::vector<btGpuXpbdVec> nodeMotion(nodes.size(),btGpuXpbdVec{0,0,0});
+    auto& nodeMotion=cache.nodeMotion;nodeMotion.assign(nodes.size(),btGpuXpbdVec{0,0,0});
     for(size_t n=0;n<nodes.size();++n)
     {
         const double scale=nodes[n].inverseMass*stepSquared;

@@ -892,6 +892,8 @@ public:
 	tFaceArray m_faces;                // Faces
 	tRenderFaceArray m_renderFaces;    // Faces
 	tTetraArray m_tetras;              // Tetras
+	// Bumped when tetra connectivity or rest shape changes, so solvers can keep their copy otherwise.
+	int m_tetraRevision = 0;
 	// Keep dynamic tetra membership outside Node. Nodes are stored in a relocatable
 	// btAlignedObjectArray, while nested dynamic containers need independent ownership.
 	btAlignedObjectArray<btAlignedObjectArray<int>> m_nodeTetraMembership;
