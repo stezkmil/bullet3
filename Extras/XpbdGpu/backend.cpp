@@ -72,6 +72,8 @@ struct State
     CUfunction prepareContacts=nullptr;
     CUfunction refineTriangleContacts=nullptr,completeTriangleContacts=nullptr;
     CUfunction discoverVolumeContacts=nullptr;
+    CUfunction measureShift=nullptr,decideSearch=nullptr,recordSearch=nullptr;
+    CUfunction listVertexCandidates=nullptr,testVertexCandidates=nullptr,listTriangleCandidates=nullptr,testTriangleCandidates=nullptr;
     CUdeviceptr volumeBodies=0;
     int volumeCount=0;
     CUdeviceptr tetBodies=0;
@@ -115,13 +117,22 @@ struct State
     bool partitionStale=true,frozenStale=true;
     void clearPartition()
     {
-        for(auto p:{frozenRigids,partitionCounts,movingChildren,movingVertices,queriedVertices,volumeVertices,movingLeaves,movingTriangles}) if(p) cuMemFree(p);
-        frozenRigids=partitionCounts=movingChildren=movingVertices=queriedVertices=volumeVertices=movingLeaves=movingTriangles=0;
+        for(auto p:{frozenRigids,partitionCounts,movingChildren,movingVertices,queriedVertices,volumeVertices,movingLeaves,movingTriangles,vertexRanges,triangleRanges,searchBuilt}) if(p) cuMemFree(p);
+        frozenRigids=partitionCounts=movingChildren=movingVertices=queriedVertices=volumeVertices=movingLeaves=movingTriangles=vertexRanges=triangleRanges=searchBuilt=0;
         movingVertexCount=queriedVertexCount=volumeVertexCount=movingLeafCount=0;frozen.clear();frozenStates.clear();
         partitionStale=frozenStale=true;
     }
     CUdeviceptr contactCache=0,contactCount=0,references=0;
     int contactCapacity=1048576;
+    // Candidate lists of the step's contact searches (see decideSearch in kernels.cu): per query ranges into candidates,
+    // each moving point's swept segment when they were built, and the device-side search state.
+    CUdeviceptr candidates=0,vertexRanges=0,triangleRanges=0,searchBuilt=0,searchState=0;
+    int candidateCapacity=8388608;
+    // Lists hold the pairs within the margin grown by this many margins; half of it is the motion they stay valid for.
+    static constexpr float searchSkinMargins=10;
+    float searchSkin=0;
+    // Lists must be rebuilt after anything moves outside the measured points or the pairs that may collide change.
+    bool invalidateSearch() { return !searchState||check(cuMemsetD32Async(searchState+2*sizeof(int),0,1,stream)); }
     int count=0;
     int vertexCount=0,triangleCount=0,treeCount=0;
     float margin=0,clearance=0;
@@ -169,8 +180,8 @@ struct State
         if(remapOffsets) cuMemFree(remapOffsets);remapOffsets=0;
         if(remapTets) cuMemFree(remapTets);remapTets=0;
         if(volumeBodies) cuMemFree(volumeBodies);volumeBodies=0;volumeCount=0;
-        for(auto p:{maps,positions,triangles,tree,leaves,boxes,ready,corrections,contactCache,contactCount,references,motion}) if(p) cuMemFree(p);
-        contactCache=contactCount=references=motion=0;
+        for(auto p:{maps,positions,triangles,tree,leaves,boxes,ready,corrections,contactCache,contactCount,references,motion,candidates,searchState}) if(p) cuMemFree(p);
+        contactCache=contactCount=references=motion=candidates=searchState=0;
         maps=positions=triangles=tree=leaves=boxes=ready=corrections=0;vertexCount=triangleCount=treeCount=0;
         clearPartition();
     }
@@ -283,6 +294,13 @@ void* create(int ordinal)
            s->check(cuModuleGetFunction(&s->refineTriangleContacts,s->module,"refineTriangleContacts")) &&
            s->check(cuModuleGetFunction(&s->completeTriangleContacts,s->module,"completeTriangleContacts")) &&
            s->check(cuModuleGetFunction(&s->discoverVolumeContacts,s->module,"discoverVolumeContacts")) &&
+           s->check(cuModuleGetFunction(&s->measureShift,s->module,"measureShift")) &&
+           s->check(cuModuleGetFunction(&s->decideSearch,s->module,"decideSearch")) &&
+           s->check(cuModuleGetFunction(&s->recordSearch,s->module,"recordSearch")) &&
+           s->check(cuModuleGetFunction(&s->listVertexCandidates,s->module,"listVertexCandidates")) &&
+           s->check(cuModuleGetFunction(&s->testVertexCandidates,s->module,"testVertexCandidates")) &&
+           s->check(cuModuleGetFunction(&s->listTriangleCandidates,s->module,"listTriangleCandidates")) &&
+           s->check(cuModuleGetFunction(&s->testTriangleCandidates,s->module,"testTriangleCandidates")) &&
            s->check(cuModuleGetFunction(&s->countContacts,s->module,"countContacts")) &&
            s->check(cuModuleGetFunction(&s->solveContacts,s->module,"solveContacts")) &&
            s->check(cuModuleGetFunction(&s->applyContacts,s->module,"applyContacts")) &&
@@ -426,8 +444,8 @@ bool partitionSurface(State& s)
     };
     if(!run(0)) return 0;
     s.clearGraph();
-    for(auto p:{s.movingVertices,s.queriedVertices,s.volumeVertices,s.movingLeaves,s.movingTriangles}) if(p) cuMemFree(p);
-    s.movingVertices=s.queriedVertices=s.volumeVertices=s.movingLeaves=s.movingTriangles=0;
+    for(auto p:{s.movingVertices,s.queriedVertices,s.volumeVertices,s.movingLeaves,s.movingTriangles,s.vertexRanges,s.triangleRanges,s.searchBuilt}) if(p) cuMemFree(p);
+    s.movingVertices=s.queriedVertices=s.volumeVertices=s.movingLeaves=s.movingTriangles=s.vertexRanges=s.triangleRanges=s.searchBuilt=0;
     s.movingVertexCount=s.queriedVertexCount=s.volumeVertexCount=s.movingLeafCount=0;
     const auto allocate=[&](CUdeviceptr& p,int n) { return !n||s.check(cuMemAlloc(&p,size_t(n)*sizeof(int))); };
     if(!allocate(s.movingVertices,counts[0])||!allocate(s.queriedVertices,counts[1])||!allocate(s.volumeVertices,counts[2])||
@@ -435,6 +453,9 @@ bool partitionSurface(State& s)
     void* childArgs[]={&s.tree,&s.ready,&s.movingChildren,&s.treeCount};
     if(!s.launch(s.countMovingChildren,s.treeCount,childArgs)) return 0;
     s.movingVertexCount=counts[0];s.queriedVertexCount=counts[1];s.volumeVertexCount=counts[2];s.movingLeafCount=counts[3];
+    if(s.searchState&&((counts[1]&&!s.check(cuMemAlloc(&s.vertexRanges,size_t(counts[1])*sizeof(int)*2)))||
+       (counts[3]&&!s.check(cuMemAlloc(&s.triangleRanges,size_t(counts[3])*sizeof(int)*2)))||
+       (counts[0]&&!s.check(cuMemAlloc(&s.searchBuilt,size_t(counts[0])*2*sizeof(gpu::btGpuXpbdVec))))||!s.invalidateSearch())) return 0;
     s.frozen.assign(frozen.begin(),frozen.end());s.frozenStates=std::move(states);
     s.partitionStale=false;s.frozenStale=true;return 1;
 }
@@ -446,7 +467,7 @@ bool refreshSurface(State& s)
     void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&all,&s.vertexCount,&s.speculativeDt,&s.speculativeGravity};
     void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.leaves,&s.boxes,&s.ready,&s.triangleCount,&s.motion,&waitForBoth};
     if(!s.launch(s.skin,s.vertexCount,skinArgs)||!s.launch(s.speculate,s.vertexCount,speculateArgs)||
-       !s.check(cuMemsetD32Async(s.ready,0,s.treeCount,s.stream))||!s.launch(s.refit,s.triangleCount,refitArgs)) return 0;
+       !s.check(cuMemsetD32Async(s.ready,0,s.treeCount,s.stream))||!s.launch(s.refit,s.triangleCount,refitArgs)||!s.invalidateSearch()) return 0;
     s.frozenStale=false;return 1;
 }
 // Outside graph capture: the partition changes launch sizes, and the refresh runs only when frozen parts moved.
@@ -468,6 +489,7 @@ int bodyFilters(void* value,int count,const gpu::btGpuXpbdBodyFilter* filters)
         s.bodyFilters=replacement;s.bodyFilterCount=count;
     }
     else if(count&&!s.check(cuMemcpyHtoD(s.bodyFilters,filters,count*sizeof(*filters)))) return 0;
+    if(!s.invalidateSearch()) return 0;
     s.contactsReady=false;
     s.hostBodyFilters.clear();if(count) s.hostBodyFilters.assign(filters,filters+count);
     return 1;
@@ -485,6 +507,7 @@ int disabledPairs(void* value,int count,const gpu::btGpuXpbdDisabledPair* pairs)
         keys.push_back((static_cast<unsigned long long>(a)<<32)|static_cast<unsigned int>(b));
     }
     std::sort(keys.begin(),keys.end());keys.erase(std::unique(keys.begin(),keys.end()),keys.end());
+    if(!s.invalidateSearch()) return 0;
     s.contactsReady=false;
     if(keys.size()==size_t(s.disabledPairCount))
         return keys.empty()||s.check(cuMemcpyHtoD(s.disabledPairs,keys.data(),keys.size()*sizeof(keys[0])));
@@ -688,6 +711,10 @@ int surface(void* value,int vertexCount,const gpu::btGpuXpbdSurfaceVertex* verti
     { s.clearSurface();return 0; }
     if(!s.check(cuMemAlloc(&s.contactCache,s.contactCapacity*176))||!s.check(cuMemAlloc(&s.contactCount,sizeof(int)))||!s.check(cuMemAlloc(&s.references,s.count*sizeof(int)))||
        !s.check(cuMemAlloc(&s.motion,size_t(vertexCount)*sizeof(gpu::btGpuXpbdVec))))
+    { s.clearSurface();return 0; }
+    s.searchSkin=State::searchSkinMargins*margin;
+    if(s.searchSkin>0&&(!s.check(cuMemAlloc(&s.candidates,size_t(s.candidateCapacity)*sizeof(int)))||
+       !s.check(cuMemAlloc(&s.searchState,8*sizeof(int)))||!s.check(cuMemsetD32(s.searchState,0,8))))
     { s.clearSurface();return 0; }
     s.notificationTriangleRanges=std::move(notificationTriangleRanges);
     s.vertexCount=vertexCount;s.triangleCount=triangleCount;s.treeCount=int(tree.size());s.margin=margin;s.clearance=clearance;return 1;
@@ -956,6 +983,7 @@ int selfCollision(void* value,int count,const int* bodies)
     std::vector<int> sorted;if(count) sorted.assign(bodies,bodies+count);
     for(int b:sorted) if(b<0) {s.error="Invalid self-collision body ID";return 0;}
     std::sort(sorted.begin(),sorted.end());sorted.erase(std::unique(sorted.begin(),sorted.end()),sorted.end());
+    if(!s.invalidateSearch()) return 0;
     s.contactsReady=false;
     if(sorted.size()==size_t(s.selfBodyCount))
         return sorted.empty()||s.check(cuMemcpyHtoD(s.selfBodies,sorted.data(),sorted.size()*sizeof(sorted[0])));
@@ -1003,18 +1031,37 @@ bool resetRigidCorrections(State& s)
         s.check(cuMemsetD32Async(s.rigidTorqueImpulse,0,s.rigidCount*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))&&
         s.check(cuMemsetD32Async(s.rigidReferences,0,s.rigidCount,s.stream)));
 }
-bool discoverSurfaceContacts(State& s)
+// listed: the step's searches, which may reuse candidate lists; reports and diagnostics search the whole tree.
+bool discoverSurfaceContacts(State& s,bool listed=false)
 {
     if(!s.vertexCount) return true;
             if(!updateSurface(s)||!s.check(cuMemsetD32Async(s.contactCount,0,1,s.stream))) return 0;
             void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&s.speculativeDt,&s.speculativeGravity};
             if(!s.launch(s.speculate,s.movingVertexCount,speculateArgs)) return 0;
+            listed=listed&&s.searchState;
+            CUdeviceptr vertexRanges=listed?s.vertexRanges:0,triangleRanges=listed?s.triangleRanges:0;
+            if(listed)
+            {
+                void* shiftArgs[]={&s.positions,&s.motion,&s.movingVertices,&s.movingVertexCount,&s.searchBuilt,&s.searchState};
+                void* decideArgs[]={&s.searchState,&s.searchSkin};
+                if(!s.launch(s.measureShift,s.movingVertexCount,shiftArgs)||!s.launch(s.decideSearch,1,decideArgs)||
+                   !s.launch(s.recordSearch,s.movingVertexCount,shiftArgs)) return 0;
+            }
             void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.movingLeaves,&s.boxes,&s.ready,&s.movingLeafCount,&s.motion,&s.movingChildren};
             if(!s.launch(s.refit,s.movingLeafCount,refitArgs)) return 0;
-            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.queriedVertices};
-            if(!s.launch(s.discoverContacts,s.queriedVertexCount,contactArgs)) return 0;
-            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.movingTriangles};
-            if(!s.launch(s.discoverTriangleContacts,s.movingLeafCount,triangleArgs)) return 0;
+            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.queriedVertices,&vertexRanges};
+            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.movingTriangles,&triangleRanges};
+            void* listVertexArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.queriedVertexCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.queriedVertices,
+                &s.vertexRanges,&s.candidates,&s.candidateCapacity,&s.searchState,&s.searchSkin};
+            void* testVertexArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.motion,&s.queriedVertices,&s.vertexRanges,&s.candidates};
+            void* listTriangleArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.movingLeafCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.movingTriangles,
+                &s.triangleRanges,&s.candidates,&s.candidateCapacity,&s.searchState,&s.searchSkin};
+            void* testTriangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.motion,&s.movingTriangles,&s.triangleRanges,&s.candidates};
+            // Lists are built before the tree search, which then knows which queries overflowed.
+            if(listed&&!s.launch(s.listVertexCandidates,s.queriedVertexCount,listVertexArgs)) return 0;
+            if(!s.launch(s.discoverContacts,s.queriedVertexCount,contactArgs)||(listed&&!s.launch(s.testVertexCandidates,s.queriedVertexCount,testVertexArgs))) return 0;
+            if(listed&&!s.launch(s.listTriangleCandidates,s.movingLeafCount,listTriangleArgs)) return 0;
+            if(!s.launch(s.discoverTriangleContacts,s.movingLeafCount,triangleArgs)||(listed&&!s.launch(s.testTriangleCandidates,s.movingLeafCount,testTriangleArgs))) return 0;
             void* volumeArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.incident,&s.volumeBodies,&s.volumeCount,&s.volumeVertexCount,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.volumeVertices};
             if(!s.launch(s.discoverVolumeContacts,s.volumeVertexCount*s.volumeCount,volumeArgs)) return 0;
             void* refineArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.motion};
@@ -1046,7 +1093,7 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
         // PhysX TGS prepares contacts before integrating the first increment.
         if(s.vertexCount&&k>0&&k%config->iterations==0)
         {
-            if(!discoverSurfaceContacts(s)) return false;
+            if(!discoverSurfaceContacts(s,true)) return false;
         }
         float fraction=float(k+1)/float(config->substeps*config->iterations);
         float increment=1.f/float(config->substeps*config->iterations);
@@ -1225,7 +1272,7 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
        !s.check(cuMemsetD32Async(s.accumulated,0,s.count*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))) return 0;
     if(rigidBytes&&!s.check(cuMemcpyDtoDAsync(s.startRigids,s.rigids,rigidBytes,s.stream))) return 0;
     // First-substep discovery is shared with the callback query, independent of graph topology.
-    if(!reuse&&!discoverSurfaceContacts(s)) return 0;
+    if(!reuse&&!discoverSurfaceContacts(s,true)) return 0;
     if(!s.check(cuGraphLaunch(graphExec,s.stream)) || !s.check(cuStreamSynchronize(s.stream))) return 0;
     if(!s.check(cuMemcpyDtoH(&failure,s.failure,sizeof(failure)))) return 0;
     if(failure)

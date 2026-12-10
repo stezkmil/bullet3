@@ -804,17 +804,68 @@ __device__ bool pairDisabled(int a,int b,const unsigned long long* pairs,int cou
     while(lo<hi) { int mid=lo+(hi-lo)/2;if(pairs[mid]<key) lo=mid+1;else hi=mid; }
     return lo<count&&pairs[lo]==key;
 }
+// Pairs a vertex-face test may reject at any time; only adjacency never changes and is applied to candidate lists.
+__device__ __forceinline__ bool vertexCandidate(const Map* maps,const Map& point,bool incidentVertex,int body,const Tri& t)
+{
+    if(point.body==body&&adjacentPoint(point,t,maps)) return false;
+    // Triangle witnesses alone do not constrain every corner of a broad contact patch.
+    if(incidentVertex)
+    {
+        bool moving=movingRigid(maps[t.v[0]]);for(int k=0;k<3;++k) for(int j=0;j<4;++j) moving|=maps[t.v[k]].nodes[j]>=0;
+        if(moving) return false;
+    }
+    return true;
+}
+// Vertex-face test of one leaf, shared by the tree search and the listed candidates.
+__device__ __forceinline__ void testVertexFace(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const V* motion,
+    Contact* cache,int* contactCount,int capacity,int* failure,float margin,int vertex,const Map& point,V p,bool incidentVertex,int body,int triangle)
+{
+    Tri t=tris[triangle];
+    if(!vertexCandidate(maps,point,incidentVertex,body,t)) return;
+    V a=positions[t.v[0]],b=positions[t.v[1]],c=positions[t.v[2]];
+    V normal=cross(b-a,c-a);float length2=dot(normal,normal);if(length2<1.e-20f) return;
+    normal=normal*rsqrtf(length2);
+    if(incidentVertex)
+    {
+        // Supplemental face contacts must not extend the face past a hole's rim.
+        // Edge contacts are already handled by the triangle-pair narrowphase.
+        V u=b-a,v=c-a,q=p-a;float uu=dot(u,u),uv=dot(u,v),vv=dot(v,v);
+        float denominator=uu*vv-uv*uv;
+        if(denominator<=0) return;
+        float w1=(dot(q,u)*vv-dot(q,v)*uv)/denominator;
+        float w2=(dot(q,v)*uu-dot(q,u)*uv)/denominator;
+        if(w1<-1.e-6f||w2<-1.e-6f||w1+w2>1.f+1.e-6f) return;
+    }
+    V bary=closestWeights(p,a,b,c);
+    V delta=p-(a*bary.x+b*bary.y+c*bary.z);float d2=dot(delta,delta);
+    const float reach=margin+motionLength(motion[vertex])+triangleMotion(motion,t);if(d2>reach*reach) return;
+    float signedDistance=sqrtf(d2)*(dot(delta,normal)>=0?1.f:-1.f);
+    bool dynamic=movingRigid(point)||movingRigid(maps[t.v[0]]);
+    for(int j=0;j<4;++j) if(point.nodes[j]>=0 && nodes[point.nodes[j]].w>0) dynamic=true;
+    for(int k=0;k<3;++k) for(int j=0;j<4;++j) if(maps[t.v[k]].nodes[j]>=0 && nodes[maps[t.v[k]].nodes[j]].w>0) dynamic=true;
+    if(!dynamic) return;
+    // Behind a one-sided face, edge distance must not introduce a tangential attraction.
+    // Interior witnesses use the face normal; rounded barycentrics otherwise create false friction.
+    if(d2>1.e-16f && signedDistance>0 && fminf(bary.x,fminf(bary.y,bary.z))<=1.e-6f)
+        normal=delta*(1.f/signedDistance);
+    int slot=atomicAdd(contactCount,1);
+    if(slot>=capacity) { atomicExch(failure,4);return; }
+    cache[slot]={vertex,triangle,bary,normal,-1,{1,0,0}};
+    bool material=incidentVertex;for(int j=0;j<4;++j) if(point.weights[j]<0) material=false;
+    if(material) cache[slot].state=16; // Retain a non-extrapolated vertex's material embedding.
+}
+// ranges: with candidate lists, the queries they cover are left to testVertexCandidates.
 extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const int* incident,
     const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion,
-    const int* subset)
+    const int* subset,const int2* ranges)
 {
-    int vertex=blockIdx.x*blockDim.x+threadIdx.x;if(vertex>=count) return;if(subset) vertex=subset[vertex];
-    Map point=maps[vertex];V p=positions[vertex];
+    int vertex=blockIdx.x*blockDim.x+threadIdx.x;if(vertex>=count||(ranges&&ranges[vertex].y>=0)) return;if(subset) vertex=subset[vertex];
+    Map point=maps[vertex];V p=positions[vertex];const bool incidentVertex=incident[vertex]!=0;
     // Boxes are already swept by the triangles' motion; the query sweeps the vertex along its own.
     const Box query=sweptPoint(p,motion[vertex]);
     bool movingPoint=movingRigid(point);for(int j=0;j<4;++j) movingPoint|=point.nodes[j]>=0;
-    if(incident[vertex]&&!movingPoint) return;
+    if(incidentVertex&&!movingPoint) return;
     // Static vertices are queried too: narrow pegs must also collide against dynamic faces.
     int stack[64],top=0;stack[top++]=0;
     while(top)
@@ -828,46 +879,113 @@ extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,co
             if(top>61) { atomicExch(failure,2);return; }
             stack[top++]=node.left;stack[top++]=node.right;continue;
         }
-        Tri t=tris[node.triangle];
-        if(point.body==node.body&&adjacentPoint(point,t,maps)) continue;
-        // Triangle witnesses alone do not constrain every corner of a broad contact patch.
-        if(incident[vertex])
-        {
-            bool moving=movingRigid(maps[t.v[0]]);for(int k=0;k<3;++k) for(int j=0;j<4;++j) moving|=maps[t.v[k]].nodes[j]>=0;
-            if(moving) continue;
-        }
-        V a=positions[t.v[0]],b=positions[t.v[1]],c=positions[t.v[2]];
-        V normal=cross(b-a,c-a);float length2=dot(normal,normal);if(length2<1.e-20f) continue;
-        normal=normal*rsqrtf(length2);
-        if(incident[vertex])
-        {
-            // Supplemental face contacts must not extend the face past a hole's rim.
-            // Edge contacts are already handled by the triangle-pair narrowphase.
-            V u=b-a,v=c-a,q=p-a;float uu=dot(u,u),uv=dot(u,v),vv=dot(v,v);
-            float denominator=uu*vv-uv*uv;
-            if(denominator<=0) continue;
-            float w1=(dot(q,u)*vv-dot(q,v)*uv)/denominator;
-            float w2=(dot(q,v)*uu-dot(q,u)*uv)/denominator;
-            if(w1<-1.e-6f||w2<-1.e-6f||w1+w2>1.f+1.e-6f) continue;
-        }
-        V bary=closestWeights(p,a,b,c);
-        V delta=p-(a*bary.x+b*bary.y+c*bary.z);float d2=dot(delta,delta);
-        const float reach=margin+motionLength(motion[vertex])+triangleMotion(motion,t);if(d2>reach*reach) continue;
-        float signedDistance=sqrtf(d2)*(dot(delta,normal)>=0?1.f:-1.f);
-        bool dynamic=movingRigid(point)||movingRigid(maps[t.v[0]]);
-        for(int j=0;j<4;++j) if(point.nodes[j]>=0 && nodes[point.nodes[j]].w>0) dynamic=true;
-        for(int k=0;k<3;++k) for(int j=0;j<4;++j) if(maps[t.v[k]].nodes[j]>=0 && nodes[maps[t.v[k]].nodes[j]].w>0) dynamic=true;
-        if(!dynamic) continue;
-        // Behind a one-sided face, edge distance must not introduce a tangential attraction.
-        // Interior witnesses use the face normal; rounded barycentrics otherwise create false friction.
-        if(d2>1.e-16f && signedDistance>0 && fminf(bary.x,fminf(bary.y,bary.z))<=1.e-6f)
-            normal=delta*(1.f/signedDistance);
-        int slot=atomicAdd(contactCount,1);
-        if(slot>=capacity) { atomicExch(failure,4);continue; }
-        cache[slot]={vertex,node.triangle,bary,normal,-1,{1,0,0}};
-        bool material=incident[vertex]!=0;for(int j=0;j<4;++j) if(point.weights[j]<0) material=false;
-        if(material) cache[slot].state=16; // Retain a non-extrapolated vertex's material embedding.
+        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,node.body,node.triangle);
     }
+}
+// Candidate lists: every few substeps a search with the margin grown by a skin lists each query's leaves; the substeps
+// in between test only those, until a surface point's swept segment has moved half the skin since (decideSearch).
+// searchState: rebuild now, listed candidates, lists valid, overflowed queries, largest shift (float bits).
+constexpr int listedLeaves=32;
+__device__ __forceinline__ bool boxesApart(const Box& a,const Box& b,float margin)
+{
+    return a.high.x<b.low.x-margin||a.high.y<b.low.y-margin||a.high.z<b.low.z-margin||
+        a.low.x>b.high.x+margin||a.low.y>b.high.y+margin||a.low.z>b.high.z+margin;
+}
+// Stores one query's candidates; a query with too many keeps searching the tree.
+__device__ void listCandidates(const int* found,int foundCount,bool overflow,int2* ranges,int query,int* candidates,int capacity,int* searchState)
+{
+    int start=0;
+    if(!overflow&&foundCount)
+    {
+        start=atomicAdd(searchState+1,foundCount);
+        if(start+foundCount>capacity) overflow=true;
+        else for(int i=0;i<foundCount;++i) candidates[start+i]=found[i];
+    }
+    if(overflow) atomicAdd(searchState+3,1);
+    ranges[query]=overflow?make_int2(0,-1):make_int2(start,foundCount);
+}
+// Lists the leaves within the margin grown by the skin of a box query, apart from those adjacency always excludes.
+template<class Adjacent>
+__device__ __forceinline__ void listLeaves(const Bvh* tree,const Box* boxes,const Box& query,int body,float margin,int* failure,
+    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,
+    int2* ranges,int queryIndex,int* candidates,int candidateCapacity,int* searchState,const Adjacent& adjacent)
+{
+    int found[listedLeaves],foundCount=0;bool overflow=false;
+    int stack[64],top=0;stack[top++]=0;
+    while(top)
+    {
+        int index=stack[--top];Bvh node=tree[index];
+        if(pairDisabled(node.body,body,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount)||
+           boxesApart(query,boxes[index],margin)) continue;
+        if(node.triangle<0)
+        {
+            if(top>61) { atomicExch(failure,2);return; }
+            stack[top++]=node.left;stack[top++]=node.right;continue;
+        }
+        if(body==node.body&&adjacent(node.triangle)) continue;
+        if(foundCount<listedLeaves) found[foundCount++]=index;else { overflow=true;break; }
+    }
+    listCandidates(found,foundCount,overflow,ranges,queryIndex,candidates,candidateCapacity,searchState);
+}
+struct VertexAdjacent
+{
+    const Map* maps;const Tri* tris;const Map& point;
+    __device__ bool operator()(int triangle) const { return adjacentPoint(point,tris[triangle],maps); }
+};
+extern "C" __global__ void listVertexCandidates(const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,const Box* boxes,int count,
+    float margin,int* failure,const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,
+    const int2* filters,int filterCount,const V* motion,const int* subset,int2* ranges,int* candidates,int candidateCapacity,int* searchState,float skin)
+{
+    const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count||!searchState[0]) return;
+    const int vertex=subset?subset[query]:query;const Map point=maps[vertex];
+    listLeaves(tree,boxes,sweptPoint(positions[vertex],motion[vertex]),point.body,margin+skin,failure,disabledPairs,disabledPairCount,
+        selfBodies,selfBodyCount,filters,filterCount,ranges,query,candidates,candidateCapacity,searchState,VertexAdjacent{maps,tris,point});
+}
+// A listed leaf is tested where the tree search would reach it: its swept box, as refit computes it, is in reach.
+extern "C" __global__ void testVertexCandidates(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,
+    Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const int* incident,const V* motion,const int* subset,
+    const int2* ranges,const int* candidates)
+{
+    const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count) return;
+    const int2 range=ranges[query];if(range.y<=0) return;
+    const int vertex=subset?subset[query]:query;
+    const Map point=maps[vertex];const V p=positions[vertex];const bool incidentVertex=incident[vertex]!=0;
+    bool movingPoint=movingRigid(point);for(int j=0;j<4;++j) movingPoint|=point.nodes[j]>=0;
+    if(incidentVertex&&!movingPoint) return;
+    const Box queryBox=sweptPoint(p,motion[vertex]);
+    for(int i=0;i<range.y;++i)
+    {
+        const Bvh node=tree[candidates[range.x+i]];
+        if(boxesApart(queryBox,sweptTriangle(positions,motion,tris[node.triangle]),margin)) continue;
+        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,node.body,node.triangle);
+    }
+}
+// Largest shift of any moving surface point's swept segment since the lists were built.
+extern "C" __global__ void measureShift(const V* positions,const V* motion,const int* moving,int count,const V* built,int* searchState)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    float shift=0;
+    if(i<count)
+    {
+        const int v=moving[i];const V p=positions[v],start=p-built[2*i],end=p+motion[v]-built[2*i+1];
+        shift=sqrtf(fmaxf(dot(start,start),dot(end,end)));
+        if(!(shift<3.402823466e38f)) shift=3.402823466e38f;
+    }
+    for(int offset=16;offset;offset/=2) shift=fmaxf(shift,__shfl_down_sync(0xffffffff,shift,offset));
+    if((threadIdx.x&31)==0&&shift>0) atomicMax(reinterpret_cast<unsigned*>(searchState+4),__float_as_uint(shift));
+}
+// A listed pair stays complete while the query's and the leaf's swept boxes each moved at most half the skin.
+extern "C" __global__ void decideSearch(int* searchState,float skin)
+{
+    if(threadIdx.x) return;
+    const bool rebuild=!searchState[2]||2*__uint_as_float(unsigned(searchState[4]))>skin;
+    searchState[0]=rebuild;searchState[4]=0;
+    if(rebuild) {searchState[1]=0;searchState[2]=1;searchState[3]=0;}
+}
+extern "C" __global__ void recordSearch(const V* positions,const V* motion,const int* moving,int count,V* built,const int* searchState)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count||!searchState[0]) return;
+    const int v=moving[i];built[2*i]=positions[v];built[2*i+1]=positions[v]+motion[v];
 }
 __device__ float clamp01(float x) { return fminf(1.f,fmaxf(0.f,x)); }
 __device__ V corner(int i) { return {i==0?1.f:0.f,i==1?1.f:0.f,i==2?1.f:0.f}; }
@@ -956,12 +1074,40 @@ __device__ float triangleSeparation(const V* a,const V* b,V an,V bn,float tolera
     }
     return sep;
 }
+__device__ __forceinline__ bool adjacentTriangles(const Map* maps,const Tri& ta,const Tri& tb)
+{
+    bool adjacent=false;for(int k=0;k<3;++k) adjacent|=adjacentPoint(maps[ta.v[k]],tb,maps);
+    return adjacent;
+}
+// Triangle-pair test of one leaf, shared by the tree search and the listed candidates; keeps the four closest pairs.
+__device__ __forceinline__ void testTrianglePair(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const V* motion,float margin,
+    int indexA,const Tri& ta,int body,const V* a,V an,float motionA,int bodyB,int triangle,Contact* best,float* distances,int& found)
+{
+    Tri tb=tris[triangle];bool dynamicB=movingTriangle(tb,maps,nodes);
+    if(body==bodyB&&adjacentTriangles(maps,ta,tb)) return;
+    // Volume vertex contacts cannot cover crossings between triangle edges.
+    if(dynamicB&&triangle<indexA) return;
+    V b[3]={positions[tb.v[0]],positions[tb.v[1]],positions[tb.v[2]]};
+    V bn=cross(b[1]-b[0],b[2]-b[0]);float n2=dot(bn,bn);if(n2<1.e-20f) return;
+    if(!dynamicB&&dot((a[0]+a[1]+a[2])*(1.f/3.f)-b[0],bn)<0) return;
+    bn=bn*rsqrtf(n2);
+    const float reach=margin+motionA+triangleMotion(motion,tb);
+    float separation=triangleSeparation(a,b,an,bn,reach);
+    if(separation>=reach) return;
+    V wa=corner(0),wb=corner(0),normal=bn;
+    // Keep the four closest; replace the farthest only once all four slots hold candidates.
+    int slot;
+    if(found<4) slot=found++;
+    else { slot=0;for(int j=1;j<4;++j) if(distances[j]>distances[slot]) slot=j;if(separation>=distances[slot]) return; }
+    best[slot]={ta.v[0],triangle,wb,normal,indexA,wa};distances[slot]=separation;
+}
+// ranges: with candidate lists, the queries they cover are left to testTriangleCandidates.
 extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,
     const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion,
-    const int* subset)
+    const int* subset,const int2* ranges)
 {
-    int indexA=blockIdx.x*blockDim.x+threadIdx.x;if(indexA>=count) return;if(subset) indexA=subset[indexA];
+    int indexA=blockIdx.x*blockDim.x+threadIdx.x;if(indexA>=count||(ranges&&ranges[indexA].y>=0)) return;if(subset) indexA=subset[indexA];
     Tri ta=tris[indexA];if(!movingTriangle(ta,maps,nodes)) return;
     const float motionA=triangleMotion(motion,ta);
     V a[3]={positions[ta.v[0]],positions[ta.v[1]],positions[ta.v[2]]};
@@ -980,27 +1126,46 @@ extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map*
             if(top>61) { atomicExch(failure,2);return; }
             stack[top++]=node.left;stack[top++]=node.right;continue;
         }
-        Tri tb=tris[node.triangle];bool dynamicB=movingTriangle(tb,maps,nodes);
-        if(body==node.body)
-        {
-            bool adjacent=false;for(int k=0;k<3;++k) adjacent|=adjacentPoint(maps[ta.v[k]],tb,maps);
-            if(adjacent) continue;
-        }
-        // Volume vertex contacts cannot cover crossings between triangle edges.
-        if(dynamicB&&node.triangle<indexA) continue;
-        V b[3]={positions[tb.v[0]],positions[tb.v[1]],positions[tb.v[2]]};
-        V bn=cross(b[1]-b[0],b[2]-b[0]);float n2=dot(bn,bn);if(n2<1.e-20f) continue;
-        if(!dynamicB&&dot((a[0]+a[1]+a[2])*(1.f/3.f)-b[0],bn)<0) continue;
-        bn=bn*rsqrtf(n2);
-        const float reach=margin+motionA+triangleMotion(motion,tb);
-        float separation=triangleSeparation(a,b,an,bn,reach);
-        if(separation>=reach) continue;
-        V wa=corner(0),wb=corner(0),normal=bn;
-        // Keep the four closest; replace the farthest only once all four slots hold candidates.
-        int slot;
-        if(found<4) slot=found++;
-        else { slot=0;for(int j=1;j<4;++j) if(distances[j]>distances[slot]) slot=j;if(separation>=distances[slot]) continue; }
-        best[slot]={ta.v[0],node.triangle,wb,normal,indexA,wa};distances[slot]=separation;
+        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,node.body,node.triangle,best,distances,found);
+    }
+    for(int i=0;i<found;++i)
+    {
+        int slot=atomicAdd(contactCount,1);if(slot>=capacity) { atomicExch(failure,4);continue; }cache[slot]=best[i];
+    }
+}
+struct TriangleAdjacent
+{
+    const Map* maps;const Tri* tris;const Tri& ta;
+    __device__ bool operator()(int triangle) const { return adjacentTriangles(maps,ta,tris[triangle]); }
+};
+extern "C" __global__ void listTriangleCandidates(const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,const Box* boxes,int count,
+    float margin,int* failure,const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,
+    const int2* filters,int filterCount,const V* motion,const int* subset,int2* ranges,int* candidates,int candidateCapacity,int* searchState,float skin)
+{
+    const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count||!searchState[0]) return;
+    const Tri ta=tris[subset?subset[query]:query];
+    listLeaves(tree,boxes,sweptTriangle(positions,motion,ta),maps[ta.v[0]].body,margin+skin,failure,disabledPairs,disabledPairCount,
+        selfBodies,selfBodyCount,filters,filterCount,ranges,query,candidates,candidateCapacity,searchState,TriangleAdjacent{maps,tris,ta});
+}
+extern "C" __global__ void testTriangleCandidates(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,
+    Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const V* motion,const int* subset,
+    const int2* ranges,const int* candidates)
+{
+    const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count) return;
+    const int2 range=ranges[query];if(range.y<=0) return;
+    const int indexA=subset?subset[query]:query;
+    Tri ta=tris[indexA];if(!movingTriangle(ta,maps,nodes)) return;
+    const float motionA=triangleMotion(motion,ta);
+    V a[3]={positions[ta.v[0]],positions[ta.v[1]],positions[ta.v[2]]};
+    V an=cross(a[1]-a[0],a[2]-a[0]);if(dot(an,an)<1.e-20f) return;
+    an=an*rsqrtf(dot(an,an));
+    const Box bound=sweptTriangle(positions,motion,ta);const int body=maps[ta.v[0]].body;
+    Contact best[4];float distances[4]={0,0,0,0};int found=0;
+    for(int i=0;i<range.y;++i)
+    {
+        const Bvh node=tree[candidates[range.x+i]];
+        if(boxesApart(bound,sweptTriangle(positions,motion,tris[node.triangle]),margin)) continue;
+        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,node.body,node.triangle,best,distances,found);
     }
     for(int i=0;i<found;++i)
     {
