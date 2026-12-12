@@ -124,7 +124,7 @@ struct btDeformableGpuXpbdTgsWorld
     std::string error;
     bool hasTargets=false;
     btVector3 origin=btVector3(0,0,0);
-    bool hasOrigin=false;
+    bool hasOrigin=false,originMoving=false;
 
     int automaticSubsteps=1,calmSteps=0,calmLevel=1;
 
@@ -538,14 +538,22 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         for(int b=0;b<m_softBodies.size();++b) total+=size_t(m_softBodies[b]->m_nodes.size());
         nodes.reserve(total);forces.reserve(total);
     }
+    // Solver coordinates are floats relative to an origin subtracted in host precision. It is taken from a moving body,
+    // where contacts are resolved: far from the origin a float step outgrows small gaps. A static origin is kept only
+    // until something moves; moving it then rebuilds everything uploaded relative to the old one.
+    if(!cache.originMoving)
+    {
+        const btVector3* anchor=nullptr;bool moving=false;
+        for(int b=0;b<m_softBodies.size()&&!anchor;++b) if(m_softBodies[b]->m_nodes.size()) { anchor=&m_softBodies[b]->m_nodes[0].m_x;moving=true; }
+        for(int i=0;i<m_collisionObjects.size()&&!anchor;++i)
+            if(auto* rigid=btRigidBody::upcast(m_collisionObjects[i]);rigid&&!rigid->isStaticOrKinematicObject()) { anchor=&rigid->getWorldTransform().getOrigin();moving=true; }
+        for(int i=0;i<m_collisionObjects.size()&&!anchor&&!cache.hasOrigin;++i)
+            if(auto* rigid=btRigidBody::upcast(m_collisionObjects[i])) anchor=&rigid->getWorldTransform().getOrigin();
+        if(anchor) { cache.origin=*anchor;cache.hasOrigin=true;cache.originMoving=moving;cache.key.clear(); }
+    }
     for(int b=0;b<m_softBodies.size();++b)
     {
         auto* body=m_softBodies[b];
-        // Keep solver coordinates local by subtracting the origin in host precision.
-        if(!cache.hasOrigin&&body->m_nodes.size())
-        {
-            cache.origin=body->m_nodes[0].m_x;cache.hasOrigin=true;
-        }
         if(!body->m_tetras.size()||body->m_anchors.size())
             { fail("GPU XPBD requires tetrahedral bodies; use deformable anchors instead of legacy soft anchors");return; }
         int owner=m_collisionObjects.findLinearSearch(body);
@@ -625,7 +633,6 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         // Static rigids are uploaded as zero-velocity kinematic bodies, so a host move updates their
         // transform each step instead of re-uploading the whole collision scene.
         auto* rigid=btRigidBody::upcast(m_collisionObjects[i]);if(!rigid) continue;
-        if(!cache.hasOrigin) {cache.origin=rigid->getWorldTransform().getOrigin();cache.hasOrigin=true;}
         btGpuXpbdRigid r={};auto transform=rigid->getCenterOfMassTransform();
         const bool kinematic=rigid->isStaticOrKinematicObject();
         if(kinematic)
