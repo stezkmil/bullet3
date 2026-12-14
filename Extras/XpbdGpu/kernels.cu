@@ -285,10 +285,18 @@ extern "C" __global__ void predict(Node* nodes,const V* force,V* accumulated,int
     }
     V dx=(p.v+p.vLow)*dt;addPosition(p,dx);accumulated[i]=accumulated[i]+dx;nodes[i]=p;
 }
+// Implicit viscous impulse on one strain mode, applied repeats times in a row: each application keeps 1/(1+viscosity*weight)
+// of the mode's rate, so one pass keeps that fraction to the power repeats.
+__device__ float dampingImpulse(float viscosity,float rate,float weight,int repeats)
+{
+    if(repeats==1) return -viscosity*rate/(1+viscosity*weight);
+    if(weight<=0) return -repeats*viscosity*rate;
+    return -rate/weight*(1-powf(1+viscosity*weight,-float(repeats)));
+}
 // Split Rayleigh viscosity from elasticity. Damping acts on the accepted velocity,
 // before adding this increment's external impulse; it therefore vanishes at static equilibrium.
 // Six orthonormal symmetric strain modes diagonalize the isotropic constitutive tensor.
-extern "C" __global__ void dampTets(Node* nodes,const Tet* tets,int begin,int count,float dt)
+extern "C" __global__ void dampTets(Node* nodes,const Tet* tets,int begin,int count,float dt,int repeats)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
     Tet t=tets[begin+i];if(t.damping<=0) return;
@@ -308,7 +316,7 @@ extern "C" __global__ void dampTets(Node* nodes,const Tet* tets,int begin,int co
         float weight=0,rate=0;
         for(int j=0;j<4;++j) { weight+=p[j].w*dot(grad[j],grad[j]);if(j) rate+=dot(grad[j],velocityDifference(p[j],p[0])); }
         float viscosity=t.damping*t.volume*(2*mu+(mode==0?3*lambda:0))*dt;
-        float impulse=-viscosity*rate/(1+viscosity*weight);
+        float impulse=dampingImpulse(viscosity,rate,weight,repeats);
         for(int j=0;j<4;++j) addVelocity(p[j],grad[j]*(p[j].w*impulse));
     }
     for(int j=0;j<4;++j) {nodes[t.n[j]].v=p[j].v;nodes[t.n[j]].vLow=p[j].vLow;}
@@ -486,7 +494,7 @@ extern "C" __global__ void solveFastTets(::Node* nodes,const ::Tet* tets,Q* rota
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count) solveFastTet(nodes,tets,rotations,begin+i,stepDt,first);
 }
-extern "C" __global__ void dampFastTets(::Node* nodes,const ::Tet* tets,int begin,int count,float stepDt)
+extern "C" __global__ void dampFastTets(::Node* nodes,const ::Tet* tets,int begin,int count,float stepDt,int repeats)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
     float dt=float(stepDt);Tet t=loadTet(tets[begin+i]);if(t.damping<=0) return;
@@ -506,7 +514,7 @@ extern "C" __global__ void dampFastTets(::Node* nodes,const ::Tet* tets,int begi
         float weight=0,rate=0;
         for(int j=0;j<4;++j) { weight+=p[j].w*dot(grad[j],grad[j]);if(j) rate+=dot(grad[j],p[j].v-p[0].v); }
         float viscosity=t.damping*t.volume*(2*mu+(mode==0?3*lambda:0))*dt;
-        float impulse=-viscosity*rate/(1+viscosity*weight);
+        float impulse=dampingImpulse(viscosity,rate,weight,repeats);
         for(int j=0;j<4;++j) { V dv=grad[j]*(p[j].w*impulse);p[j].v=p[j].v+dv;correction[j]=correction[j]+dv; }
     }
     for(int j=0;j<4;++j) ::addVelocity(nodes[t.n[j]],::V{correction[j].x,correction[j].y,correction[j].z});
@@ -666,13 +674,31 @@ extern "C" __global__ void skin(const Node* nodes,const Map* maps,V* positions,c
 }
 // Speculative contacts: each surface vertex's predicted displacement during the next substep.
 // Contacts found along it keep their positive gap and stay inactive until it closes.
-extern "C" __global__ void speculate(const Node* nodes,const Map* maps,V* motion,const int* subset,int count,float dt,V gravity)
+// Acceleration of a node by its applied force and the elastic part of its springs, as predict applies them.
+__device__ V appliedAcceleration(const Node& p,int node,const V* force,const Spring* springs,int springCount)
+{
+    V a=force[node]*p.w;
+    for(int j=0;j<springCount;++j) if(springs[j].node==node)
+    {
+        V elastic=((springs[j].target-p.p)-p.pLow)*springs[j].stiffness;const float length=sqrtf(dot(elastic,elastic));
+        if(length>springs[j].maxForce) elastic=elastic*(springs[j].maxForce/length);
+        a=a+elastic*p.w;
+    }
+    return a;
+}
+// Predicted motion over a substep: velocity, gravity and applied forces. Motion it misses is clipped by the motion limit.
+extern "C" __global__ void speculate(const Node* nodes,const Map* maps,V* motion,const int* subset,int count,float dt,V gravity,const V* force,
+    const Spring* springs,int springCount)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;if(subset) i=subset[i];
     Map m=maps[i];V v={0,0,0};bool dynamic=false;
-    if(rigidIndex(m)>=0) { v=rigidVelocity(m);dynamic=activeRigids[rigidIndex(m)].w>0; }
-    else for(int j=0;j<4;++j) if(m.nodes[j]>=0) { v=v+nodeVelocity(nodes[m.nodes[j]])*m.weights[j];dynamic|=nodes[m.nodes[j]].w>0; }
-    if(dynamic) v=v+gravity*dt;
+    if(rigidIndex(m)>=0) { v=rigidVelocity(m);dynamic=activeRigids[rigidIndex(m)].w>0;if(dynamic) v=v+gravity*dt; }
+    else for(int j=0;j<4;++j) if(m.nodes[j]>=0)
+    {
+        const Node& n=nodes[m.nodes[j]];V nv=nodeVelocity(n);
+        if(n.w>0) { nv=nv+(gravity+appliedAcceleration(n,m.nodes[j],force,springs,springCount))*dt;dynamic=true; }
+        v=v+nv*m.weights[j];
+    }
     motion[i]=v*dt;
 }
 __device__ float motionLength(V d) { return sqrtf(dot(d,d)); }
@@ -724,6 +750,162 @@ __device__ V closestWeights(V p,V a,V b,V c)
     float inv=1.f/(va+vb+vc);return {1-(vb+vc)*inv,vb*inv,vc*inv};
 }
 __device__ void add(V* p,V v) { atomicAdd(&p->x,v.x);atomicAdd(&p->y,v.y);atomicAdd(&p->z,v.z); }
+// Contact sidedness: each vertex-face and triangle-face pair keeps the side of the face it was found on,
+// so a contact never pulls a vertex through a thin plate or an open sheet to the side it came from.
+struct SideEntry { unsigned long long key;int side,unused; };
+// TEMPORARY SWITCH: the side rule of BT_GPU_XPBD_CONTACT_SIDEDNESS; with only the motion limit, its tables serve limitSide.
+__device__ int legacySides;
+// TEMPORARY SWITCH (BT_GPU_XPBD_CAP_VELOCITY=1): a clip by the cap alone keeps the velocity.
+__device__ int capKeepsVelocity;
+// TEMPORARY SWITCH (BT_GPU_XPBD_PROJECT_BLAME=0): the projection's minimum-norm split instead of the split by approach.
+__device__ int projectByApproach;
+// TEMPORARY SWITCH (BT_GPU_XPBD_CORNER_PLANES): 0 no planes from static corners for the moving faces' points, 1 only corners over a face, 2 all.
+__device__ int cornerPlanes;
+__device__ int evictLoosest;
+__device__ int netExempt=1; // TEMPORARY SWITCH: BT_GPU_XPBD_NET_EXEMPT=0 clips by the approaching nodes even when the point as a whole keeps to the plane
+// TEMPORARY SWITCH (BT_GPU_XPBD_CAP_TOLERANCE): the step's largest clip by the cap, which held a node off its predicted path.
+__device__ float largestCapClip;
+__device__ void noteCapClip(float length,bool cap) { if(cap) atomicMax(reinterpret_cast<int*>(&largestCapClip),__float_as_int(length)); }
+__device__ float freezeSlack; // TEMPORARY SWITCH: what the scalar clip after the normal clip lets a plane's approach exceed
+// TEMPORARY SWITCH (BT_GPU_XPBD_PAIR_PLANES=0): listed triangle planes in the query threads, not one thread per pair.
+__device__ int pairPlanes;
+constexpr unsigned long long emptySide=~0ull;
+__device__ unsigned int sideHash(unsigned long long key)
+{
+    key^=key>>33;key*=0xff51afd7ed558ccdull;key^=key>>33;key*=0xc4ceb9fe1a85ec53ull;key^=key>>33;return unsigned(key);
+}
+__device__ int lookupSide(const SideEntry* table,int capacity,unsigned long long key,int& info)
+{
+    unsigned int slot=sideHash(key)&unsigned(capacity-1);
+    for(int probe=0;probe<64;++probe,slot=(slot+1)&unsigned(capacity-1))
+    {
+        unsigned long long stored=table[slot].key;
+        if(stored==key) { info=table[slot].unused;return table[slot].side; }
+        if(stored==emptySide) return 0;
+    }
+    return 0;
+}
+__device__ void insertSide(SideEntry* table,int* used,int* usedCount,int capacity,unsigned long long key,int side,int info)
+{
+    unsigned int slot=sideHash(key)&unsigned(capacity-1);
+    for(int probe=0;probe<64;++probe,slot=(slot+1)&unsigned(capacity-1))
+    {
+        unsigned long long previous=atomicCAS(&table[slot].key,emptySide,key);
+        if(previous==emptySide) { table[slot].side=side;table[slot].unused=info;used[atomicAdd(usedCount,1)]=int(slot);return; }
+        if(previous==key) return;
+    }
+}
+__device__ V closestPoint(V p,const V* tri) { V w=closestWeights(p,tri[0],tri[1],tri[2]);return tri[0]*w.x+tri[1]*w.y+tri[2]*w.z; }
+// Whether p lies within the triangle's prism, with a relative tolerance.
+__device__ bool insideTriangle(V p,V a,V b,V c)
+{
+    V u=b-a,v=c-a,q=p-a;float uu=dot(u,u),uv=dot(u,v),vv=dot(v,v),denominator=uu*vv-uv*uv;
+    if(denominator<=0) return false;
+    float w1=(dot(q,u)*vv-dot(q,v)*uv)/denominator,w2=(dot(q,v)*uu-dot(q,u)*uv)/denominator;
+    return w1>=-1.e-4f&&w2>=-1.e-4f&&w1+w2<=1.0001f;
+}
+// The side of the face a point keeps. A known pair keeps its side unless the point changed sides other than by passing to the
+// back through the face or a neighbour near it: around its edge, or out of a closed body to the front. A new pair takes the current side, but the
+// front before there is any history, so initial overlaps are pushed out, or when the point just passed to the back through
+// the face or a neighbour near it.
+// sides holds two tables: the previous discovery's (read) and this discovery's (written), swapped by sideState[0];
+// sideState[3] is zero before the first discovery and after a change of the colliding pairs.
+__device__ int pairSide(unsigned long long key,V p,V previous,const V* tri,const V* previousTri,
+    SideEntry* sides,int* used,int* sideState,int capacity,int bodyA,int bodyB,bool& crossedFace,int& adoptedFrom,int& adoptedInfo)
+{
+    V n=cross(tri[1]-tri[0],tri[2]-tri[0]),m=cross(previousTri[1]-previousTri[0],previousTri[2]-previousTri[0]);
+    const float before=dot(previous-previousTri[0],m),now=dot(p-tri[0],n);
+    const int sideNow=now>=0?1:-1,sideBefore=before>=0?1:-1;
+    bool through=false,beside=false;
+    if(sideNow<sideBefore)
+    {
+        // Where the point met the face's plane, with the face moved linearly over the interval.
+        const float t=fminf(1.f,fmaxf(0.f,before/(before-now)));
+        V a=previousTri[0]+(tri[0]-previousTri[0])*t,b=previousTri[1]+(tri[1]-previousTri[1])*t,c=previousTri[2]+(tri[2]-previousTri[2])*t;
+        const V x=previous+(p-previous)*t;
+        through=insideTriangle(x,a,b,c);
+        // Through a neighbouring face near the shared edge.
+        const V w=closestWeights(x,a,b,c),offset=x-(a*w.x+b*w.y+c*w.z),current=p-closestPoint(p,tri),motion=p-previous;
+        beside=through||dot(offset,offset)<=(dot(current,current)+dot(motion,motion))*4.f;
+    }
+    const int parity=sideState[0];
+    int info=0;
+    int side=lookupSide(sides+size_t(parity)*capacity,capacity,key,info);
+    crossedFace=beside;adoptedFrom=0;
+    if(side&&!beside&&sideNow!=sideBefore&&side!=sideNow) { adoptedFrom=side;adoptedInfo=info; }
+    if(!side) side=!sideState[3]||beside?1:sideNow;
+    // Passing to the back through a neighbour near the face is passing through the surface too: keep the side.
+    else if(!beside&&sideNow!=sideBefore) side=sideNow;
+    insertSide(sides+size_t(parity^1)*capacity,used+size_t(parity^1)*capacity,sideState+1+(parity^1),capacity,key,side,0);
+    return side;
+}
+// With the motion limit nothing crosses a face between searches. A pair near the face keeps the side it had at the last
+// search; a new one takes the side its points were on then. A shallow overlap of points that were not behind is pushed out
+// to the front; anything deeper than front is the far side of a closed solid.
+__device__ int limitSide(unsigned long long key,float height,float previousHeight,const SideEntry* sides,const int* sideState,int capacity,
+    float band,float front)
+{
+    if(fabsf(height)<front)
+    {
+        int info;const int kept=lookupSide(sides+size_t(sideState[0])*capacity,capacity,key,info);
+        if(kept) return kept;
+    }
+    if(height>=band) return 1;
+    if(height<=-front) return -1;
+    if(height<=-band) return sideState[3]&&previousHeight<=-band?-1:1;
+    if(sideState[3]&&fabsf(previousHeight)>=band) return previousHeight>0?1:-1;
+    return 1;
+}
+__device__ void keepSide(unsigned long long key,int side,SideEntry* sides,int* used,int* sideState,int capacity)
+{
+    const int next=sideState[0]^1;
+    insertSide(sides+size_t(next)*capacity,used+size_t(next)*capacity,sideState+1+next,capacity,key,side,0);
+}
+// Whether a point's closest point lies inside the face: only then does the face have a side for it.
+__device__ bool overFace(V w) { return w.x>1.e-4f&&w.y>1.e-4f&&w.z>1.e-4f; }
+__device__ float faceHeight(V p,V a,V b,V c) { const V n=cross(b-a,c-a);return dot(p-a,n)*rsqrtf(fmaxf(dot(n,n),1.e-30f)); }
+// Empties the table this discovery writes; its slots were listed when it was last written.
+// A pair that would switch side around its face's edge waits until the point's other faces are tested: if the point passed
+// through or near any face of that body in this search, it went through the surface, not around it, and the pair keeps its side.
+struct SideScan
+{
+    int crossed[4],crossedCount=0,triangle[8],body[8],kept[8],info[8],deferredCount=0,forced=0;bool crossedOverflow=false;
+    __device__ void markCrossed(int b)
+    {
+        for(int i=0;i<crossedCount;++i) if(crossed[i]==b) return;
+        if(crossedCount<4) crossed[crossedCount++]=b;else crossedOverflow=true;
+    }
+    __device__ bool passedThrough(int b) const
+    {
+        for(int i=0;i<crossedCount;++i) if(crossed[i]==b) return true;
+        return crossedOverflow;
+    }
+    __device__ bool defer(int t,int b,int k,int i)
+    {
+        if(deferredCount==8) return false;
+        triangle[deferredCount]=t;body[deferredCount]=b;kept[deferredCount]=k;info[deferredCount++]=i;return true;
+    }
+    // The side of deferred pair i; restores the kept side in the table this discovery writes.
+    __device__ int settle(int i,unsigned long long key,SideEntry* sides,const int* sideState,int capacity) const
+    {
+        if(!passedThrough(body[i])) return -kept[i];
+        SideEntry* table=sides+size_t(sideState[0]^1)*capacity;
+        unsigned int slot=sideHash(key)&unsigned(capacity-1);
+        for(int probe=0;probe<64;++probe,slot=(slot+1)&unsigned(capacity-1))
+        {
+            if(table[slot].key==key) { table[slot].side=kept[i];break; }
+            if(table[slot].key==emptySide) break;
+        }
+        return kept[i];
+    }
+};
+extern "C" __global__ void clearSides(SideEntry* sides,const int* used,const int* sideState,int capacity)
+{
+    const int next=sideState[0]^1,count=sideState[1+next];
+    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=blockDim.x*gridDim.x) sides[size_t(next)*capacity+used[size_t(next)*capacity+i]].key=emptySide;
+}
+extern "C" __global__ void startSides(int* sideState) { if(threadIdx.x==0) sideState[1+(sideState[0]^1)]=0; }
+extern "C" __global__ void swapSides(int* sideState) { if(threadIdx.x==0) {sideState[0]^=1;sideState[3]=1;} }
 struct Contact { int vertex,triangle;V bary,normal;int triangleA;V baryA;Map simA,simB;float bias;int prepared;float impulse;int state;V tangentImpulse;float friction; };
 static_assert(sizeof(Contact)==176,"Contact allocation size");
 __device__ V mappedPosition(const Node* nodes,Map m)
@@ -816,9 +998,124 @@ __device__ __forceinline__ bool vertexCandidate(const Map* maps,const Map& point
     }
     return true;
 }
+// TEMPORARY SWITCH (BT_GPU_XPBD_MOTION_LIMIT): motion limit after OGC, in the planar form of Divide-and-Truncate. Each
+// contact search gives every pair a plane between the soft surface and the obstacle; until the next search a point may move
+// toward it by at most a share of the gap, so it cannot reach anything it could cross.
+struct Plane { V direction;float budget; };
+constexpr int limitPlanes=16;
+struct Limit
+{
+    Plane* vertexPlanes;int* vertexPlaneCounts;float* vertexIso;Plane* trianglePlanes;int* trianglePlaneCounts;float* triangleIso;
+    // Planes are stored per moving point and triangle; slots map surface indices to them (-1: not moving).
+    unsigned* rigidFactors;const int* vertexSlots;const int* triangleSlots;const int* flag;float radius,front,allowance,band,slack;
+};
+__device__ bool limiting(const Limit& limit) { return limit.flag&&*limit.flag; }
+__device__ void lowerBudget(float* budget,float value) { atomicMin(reinterpret_cast<int*>(budget),__float_as_int(fmaxf(value,0.f))); }
+__device__ bool softPoint(const Node* nodes,const Map& m)
+{
+    if(rigidIndex(m)>=0) return false;
+    for(int j=0;j<4;++j) if(m.nodes[j]>=0&&nodes[m.nodes[j]].w>0) return true;
+    return false;
+}
+// Soft points and points of dynamic rigids; driven nodes and kinematic rigids follow their input unclipped.
+__device__ bool clippable(const Node* nodes,const Map& m) { return rigidIndex(m)>=0?activeRigids[rigidIndex(m)].w>0:softPoint(nodes,m); }
+// Planes farther than the point can move before the next search are left out; one without a slot is kept safe by an
+// isotropic bound of its budget.
+// A share of the gap plus the allowance, so contacts can still close it; an overlap may get no deeper than the allowance, or
+// every search would add one. The clip factors after the projection add the slack: without it a point the projection could
+// not hold locks up, its contact's push out cancelled with the push in; with it a pressed overlap can creep by it per search.
+// An overlap's budget goes negative past the allowance, so the projection takes the point back out to it (each side half
+// when both move) instead of the next search accepting the depth reached; the clip factors floor it at zero.
+__device__ float planeBudget(float share,float gap,float allowance) { return gap>=0?share*gap+allowance:(share<.5f?.5f:1.f)*gap+allowance; }
+constexpr unsigned freePlane=0x7fc00000u,busyPlane=0x7fc00001u; // quiet NaNs no budget takes
+__device__ void addPlane(Plane* planes,int* counts,float* iso,const int* slots,int index,V direction,float budget,float reach)
+{
+    if(budget>reach) return;
+    index=slots[index];if(index<0) return;
+    // Faces around an obstacle's vertex or edge give a point the same plane through its closest point: keep one, the tightest.
+    // Slots fill in order. A free slot's budget holds freePlane; the thread that claims it marks it busyPlane until its
+    // direction is written, so threads adding planes to one point at once still find each other's duplicates.
+    Plane* own=planes+size_t(index)*limitPlanes;
+    for(int j=0;j<limitPlanes;++j)
+    {
+        unsigned* bits=reinterpret_cast<unsigned*>(&own[j].budget);
+        unsigned seen=atomicCAS(bits,freePlane,busyPlane);
+        if(seen==freePlane)
+        {
+            own[j].direction=direction;
+            __threadfence();atomicExch(bits,__float_as_uint(budget));atomicMax(counts+index,j+1);
+            return;
+        }
+        while(seen==busyPlane) seen=*reinterpret_cast<volatile unsigned*>(bits);
+        const volatile float* q=&own[j].direction.x;
+        if(q[0]*direction.x+q[1]*direction.y+q[2]*direction.z>.9999f)
+        {
+            if(budget>=0) atomicMin(reinterpret_cast<int*>(bits),__float_as_int(budget));
+            else atomicMax(bits,__float_as_uint(budget));
+            return;
+        }
+    }
+    // All slots taken: the loosest plane makes room for a tighter one and only its budget goes to the isotropic bound, which
+    // bounds motion in every direction and freezes a point when it is tight. A lost race tries again: one thread per candidate
+    // pair adds planes to the same triangle at once.
+    if(evictLoosest) for(int attempt=0;attempt<64;++attempt)
+    {
+        int loosest=-1;float most=budget;
+        for(int j=0;j<limitPlanes;++j)
+        {
+            const unsigned seen=*reinterpret_cast<volatile unsigned*>(&own[j].budget);
+            if(seen==busyPlane||seen==freePlane) continue;
+            if(__uint_as_float(seen)>most) { most=__uint_as_float(seen);loosest=j; }
+        }
+        if(loosest<0) break;
+        unsigned* bits=reinterpret_cast<unsigned*>(&own[loosest].budget);
+        if(atomicCAS(bits,__float_as_uint(most),busyPlane)!=__float_as_uint(most)) continue;
+        own[loosest].direction=direction;
+        __threadfence();atomicExch(bits,__float_as_uint(budget));
+        budget=most;break;
+    }
+    lowerBudget(iso+index,fmaxf(budget,0.f));
+}
+// The plane between a point and a face: for the point, and for the face's points when the face moves. A point overlapping
+// the face from its side may go no deeper, but can still be pushed out.
+__device__ void vertexPlane(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const V* motion,const Limit& limit,
+    int vertex,const Map& point,V p,bool incidentVertex,bool clipped,int body,int triangle,const V* previous,const SideEntry* sides,const int* sideState,int sideCapacity)
+{
+    Tri t=tris[triangle];
+    if(!vertexCandidate(maps,point,incidentVertex,body,t)) return;
+    V a=positions[t.v[0]],b=positions[t.v[1]],c=positions[t.v[2]];
+    V n=cross(b-a,c-a);const float n2=dot(n,n);if(n2<1.e-20f) return;
+    n=n*rsqrtf(n2);
+    const float height=dot(p-a,n);
+    V w=closestWeights(p,a,b,c);V delta=(a*w.x+b*w.y+c*w.z)-p;float gap=sqrtf(dot(delta,delta));
+    // The plane through the closest point separates the point from the face on either side. Beside the face that is all;
+    // over it, the point has a side and may overlap it.
+    V direction=delta*(1.f/fmaxf(gap,1.e-30f));
+    const float signedGap=dot(delta,n)<=0?gap:-gap;
+    const bool over=overFace(w);
+    // Beside a face and deeper behind its plane than past its edge, the point is under the edge, inside the solid (e.g. between
+    // two coplanar faces) or past a sharp convex edge: the plane toward the edge would hold it in, and the face it is in front of
+    // bounds it instead. Shallower, it can be outside a gentle convex edge, where this plane is the one that holds it out.
+    if(!over&&height<0&&2.f*height*height>gap*gap) return;
+    const int side=sides&&over?limitSide((static_cast<unsigned long long>(vertex)<<32)|unsigned(triangle),signedGap,
+        faceHeight(previous[vertex],previous[t.v[0]],previous[t.v[1]],previous[t.v[2]]),sides,sideState,sideCapacity,limit.band,limit.front):
+        over&&height<=-limit.front?-1:1; // deeper than front is the far side of a closed solid, e.g. a sheet's other face
+    const float own=over?height*float(side):gap;
+    // Over the face, touching it or overlapping it from its side, the direction to the closest point is roundoff or would hold
+    // the overlap; the face normal on the point's side is exact there.
+    if(over||gap<.01f*limit.allowance) { direction=n*-float(side);gap=own; }
+    bool clippedFace=false;for(int k=0;k<3;++k) clippedFace|=clippable(nodes,maps[t.v[k]]);
+    const bool movingFace=clippedFace||movingRigid(maps[t.v[0]]),movingSelf=clipped||movingRigid(point);
+    if(clipped) addPlane(limit.vertexPlanes,limit.vertexPlaneCounts,limit.vertexIso,limit.vertexSlots,vertex,direction,planeBudget(movingFace?.45f:.9f,gap,limit.allowance),
+        motionLength(motion[vertex])+2*limit.radius);
+    if(clippedFace) for(int k=0;k<3;++k) if(clippable(nodes,maps[t.v[k]]))
+        addPlane(limit.vertexPlanes,limit.vertexPlaneCounts,limit.vertexIso,limit.vertexSlots,t.v[k],direction*-1.f,planeBudget(movingSelf?.45f:.9f,gap,limit.allowance),
+            motionLength(motion[t.v[k]])+2*limit.radius);
+}
 // Vertex-face test of one leaf, shared by the tree search and the listed candidates.
 __device__ __forceinline__ void testVertexFace(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const V* motion,
-    Contact* cache,int* contactCount,int capacity,int* failure,float margin,int vertex,const Map& point,V p,bool incidentVertex,int body,int triangle)
+    Contact* cache,int* contactCount,int capacity,int* failure,float margin,int vertex,const Map& point,V p,bool incidentVertex,int body,int triangle,
+    const V* previous,SideEntry* sides,int* sideUsed,int* sideState,int sideCapacity,SideScan* scan,const Limit* sideLimit)
 {
     Tri t=tris[triangle];
     if(!vertexCandidate(maps,point,incidentVertex,body,t)) return;
@@ -844,7 +1141,33 @@ __device__ __forceinline__ void testVertexFace(const Node* nodes,const Map* maps
     for(int j=0;j<4;++j) if(point.nodes[j]>=0 && nodes[point.nodes[j]].w>0) dynamic=true;
     for(int k=0;k<3;++k) for(int j=0;j<4;++j) if(maps[t.v[k]].nodes[j]>=0 && nodes[maps[t.v[k]].nodes[j]].w>0) dynamic=true;
     if(!dynamic) return;
-    // Behind a one-sided face, edge distance must not introduce a tangential attraction.
+    if(sides&&sideLimit&&!overFace(bary))
+    {
+        // Beside the face, deep below its plane is the far side of a solid's edge; the faces there hold the point.
+        if(signedDistance<-sideLimit->front) return;
+    }
+    else if(sides&&sideLimit)
+    {
+        const unsigned long long key=(static_cast<unsigned long long>(vertex)<<32)|unsigned(triangle);
+        const int side=limitSide(key,signedDistance,faceHeight(previous[vertex],previous[t.v[0]],previous[t.v[1]],previous[t.v[2]]),sides,sideState,sideCapacity,
+            sideLimit->band,sideLimit->front);
+        keepSide(key,side,sides,sideUsed,sideState,sideCapacity);
+        normal=normal*float(side);signedDistance*=float(side);
+    }
+    else if(sides&&legacySides)
+    {
+        int side=scan?scan->forced:0;
+        if(!side)
+        {
+            const V tri[3]={a,b,c},before[3]={previous[t.v[0]],previous[t.v[1]],previous[t.v[2]]};
+            bool crossedFace;int adoptedFrom,adoptedInfo=0;
+            side=pairSide((static_cast<unsigned long long>(vertex)<<32)|unsigned(triangle),p,previous[vertex],tri,before,sides,sideUsed,sideState,sideCapacity,point.body,body,crossedFace,adoptedFrom,adoptedInfo);
+            if(scan&&crossedFace) scan->markCrossed(body);
+            if(scan&&adoptedFrom&&scan->defer(triangle,body,adoptedFrom,adoptedInfo)) return;
+        }
+        normal=normal*float(side);signedDistance*=float(side);
+    }
+    // Behind the kept side, edge distance must not introduce a tangential attraction.
     // Interior witnesses use the face normal; rounded barycentrics otherwise create false friction.
     if(d2>1.e-16f && signedDistance>0 && fminf(bary.x,fminf(bary.y,bary.z))<=1.e-6f)
         normal=delta*(1.f/signedDistance);
@@ -858,59 +1181,56 @@ __device__ __forceinline__ void testVertexFace(const Node* nodes,const Map* maps
 extern "C" __global__ void discoverContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const int* incident,
     const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion,
-    const int* subset,const int2* ranges)
+    const int* subset,const int2* ranges,const V* previous,SideEntry* sides,int* sideUsed,int* sideState,int sideCapacity,Limit limit)
 {
     int vertex=blockIdx.x*blockDim.x+threadIdx.x;if(vertex>=count||(ranges&&ranges[vertex].y>=0)) return;if(subset) vertex=subset[vertex];
+    const bool limited=limiting(limit);const Limit* sideLimit=limited?&limit:nullptr;
+    // The limit needs every face within its radius, beyond the contact margin.
+    const float reach=limited?fmaxf(margin,limit.radius):margin;
     Map point=maps[vertex];V p=positions[vertex];const bool incidentVertex=incident[vertex]!=0;
     // Boxes are already swept by the triangles' motion; the query sweeps the vertex along its own.
     const Box query=sweptPoint(p,motion[vertex]);
     bool movingPoint=movingRigid(point);for(int j=0;j<4;++j) movingPoint|=point.nodes[j]>=0;
     if(incidentVertex&&!movingPoint) return;
     // Static vertices are queried too: narrow pegs must also collide against dynamic faces.
-    int stack[64],top=0;stack[top++]=0;
+    int stack[64],top=0;stack[top++]=0;SideScan scan;
     while(top)
     {
         int index=stack[--top];Bvh node=tree[index];Box box=boxes[index];
         if(pairDisabled(node.body,point.body,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount) ||
-           query.high.x<box.low.x-margin||query.high.y<box.low.y-margin||query.high.z<box.low.z-margin||
-           query.low.x>box.high.x+margin||query.low.y>box.high.y+margin||query.low.z>box.high.z+margin) continue;
+           query.high.x<box.low.x-reach||query.high.y<box.low.y-reach||query.high.z<box.low.z-reach||
+           query.low.x>box.high.x+reach||query.low.y>box.high.y+reach||query.low.z>box.high.z+reach) continue;
         if(node.triangle<0)
         {
             if(top>61) { atomicExch(failure,2);return; }
             stack[top++]=node.left;stack[top++]=node.right;continue;
         }
-        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,node.body,node.triangle);
+        if(limited) vertexPlane(nodes,maps,positions,tris,motion,limit,vertex,point,p,incidentVertex,clippable(nodes,point),node.body,node.triangle,previous,sides,sideState,sideCapacity);
+        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,node.body,node.triangle,previous,sides,sideUsed,sideState,sideCapacity,sides&&!sideLimit?&scan:nullptr,sideLimit);
+    }
+    for(int i=0;i<scan.deferredCount;++i)
+    {
+        scan.forced=scan.settle(i,(static_cast<unsigned long long>(vertex)<<32)|unsigned(scan.triangle[i]),sides,sideState,sideCapacity);
+        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,scan.body[i],scan.triangle[i],previous,sides,sideUsed,sideState,sideCapacity,&scan,sideLimit);
     }
 }
 // Candidate lists: every few substeps a search with the margin grown by a skin lists each query's leaves; the substeps
 // in between test only those, until a surface point's swept segment has moved half the skin since (decideSearch).
-// searchState: rebuild now, listed candidates, lists valid, overflowed queries, largest shift (float bits).
-constexpr int listedLeaves=32;
+// searchState: rebuild now, listed candidates, lists valid, overflowed queries (the buffer full), largest shift (float bits).
 __device__ __forceinline__ bool boxesApart(const Box& a,const Box& b,float margin)
 {
     return a.high.x<b.low.x-margin||a.high.y<b.low.y-margin||a.high.z<b.low.z-margin||
         a.low.x>b.high.x+margin||a.low.y>b.high.y+margin||a.low.z>b.high.z+margin;
 }
 // Stores one query's candidates; a query with too many keeps searching the tree.
-__device__ void listCandidates(const int* found,int foundCount,bool overflow,int2* ranges,int query,int* candidates,int capacity,int* searchState)
-{
-    int start=0;
-    if(!overflow&&foundCount)
-    {
-        start=atomicAdd(searchState+1,foundCount);
-        if(start+foundCount>capacity) overflow=true;
-        else for(int i=0;i<foundCount;++i) candidates[start+i]=found[i];
-    }
-    if(overflow) atomicAdd(searchState+3,1);
-    ranges[query]=overflow?make_int2(0,-1):make_int2(start,foundCount);
-}
-// Lists the leaves within the margin grown by the skin of a box query, apart from those adjacency always excludes.
-template<class Adjacent>
-__device__ __forceinline__ void listLeaves(const Bvh* tree,const Box* boxes,const Box& query,int body,float margin,int* failure,
+// The candidates buffer holds capacity leaves, then their owners: the listing triangle query, or -1 (vertex queries, unused slots).
+// Lists the leaves within the margin grown by the skin of a box query, apart from those adjacency always excludes. Lists have
+// any length: one walk counts the leaves, a second writes them, so a query beside many small faces needs no lone tree search.
+template<class Adjacent,class Visit>
+__device__ __forceinline__ bool walkLeaves(const Bvh* tree,const Box* boxes,const Box& query,int body,float margin,int* failure,
     const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,
-    int2* ranges,int queryIndex,int* candidates,int candidateCapacity,int* searchState,const Adjacent& adjacent)
+    const Adjacent& adjacent,Visit visit)
 {
-    int found[listedLeaves],foundCount=0;bool overflow=false;
     int stack[64],top=0;stack[top++]=0;
     while(top)
     {
@@ -919,13 +1239,32 @@ __device__ __forceinline__ void listLeaves(const Bvh* tree,const Box* boxes,cons
            boxesApart(query,boxes[index],margin)) continue;
         if(node.triangle<0)
         {
-            if(top>61) { atomicExch(failure,2);return; }
+            if(top>61) { atomicExch(failure,2);return false; }
             stack[top++]=node.left;stack[top++]=node.right;continue;
         }
         if(body==node.body&&adjacent(node.triangle)) continue;
-        if(foundCount<listedLeaves) found[foundCount++]=index;else { overflow=true;break; }
+        visit(index);
     }
-    listCandidates(found,foundCount,overflow,ranges,queryIndex,candidates,candidateCapacity,searchState);
+    return true;
+}
+template<class Adjacent>
+__device__ __forceinline__ void listLeaves(const Bvh* tree,const Box* boxes,const Box& query,int body,float margin,int* failure,
+    const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,
+    int2* ranges,int queryIndex,int* candidates,int capacity,int* searchState,const Adjacent& adjacent,int owner)
+{
+    int count=0;
+    if(!walkLeaves(tree,boxes,query,body,margin,failure,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount,adjacent,
+        [&](int) { ++count; })) return;
+    const int start=count?atomicAdd(searchState+1,count):0;
+    if(start+count>capacity)
+    {
+        for(int i=start;i<capacity;++i) candidates[capacity+i]=-1;
+        atomicAdd(searchState+3,1);ranges[queryIndex]=make_int2(0,-1);return;
+    }
+    int written=0;
+    walkLeaves(tree,boxes,query,body,margin,failure,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount,adjacent,
+        [&](int index) { if(written<count) { candidates[start+written]=index;candidates[capacity+start+written]=owner;++written; } });
+    ranges[queryIndex]=make_int2(start,written);
 }
 struct VertexAdjacent
 {
@@ -939,25 +1278,32 @@ extern "C" __global__ void listVertexCandidates(const Map* maps,const V* positio
     const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count||!searchState[0]) return;
     const int vertex=subset?subset[query]:query;const Map point=maps[vertex];
     listLeaves(tree,boxes,sweptPoint(positions[vertex],motion[vertex]),point.body,margin+skin,failure,disabledPairs,disabledPairCount,
-        selfBodies,selfBodyCount,filters,filterCount,ranges,query,candidates,candidateCapacity,searchState,VertexAdjacent{maps,tris,point});
+        selfBodies,selfBodyCount,filters,filterCount,ranges,query,candidates,candidateCapacity,searchState,VertexAdjacent{maps,tris,point},-1);
 }
 // A listed leaf is tested where the tree search would reach it: its swept box, as refit computes it, is in reach.
 extern "C" __global__ void testVertexCandidates(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,
     Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const int* incident,const V* motion,const int* subset,
-    const int2* ranges,const int* candidates)
+    const int2* ranges,const int* candidates,const V* previous,SideEntry* sides,int* sideUsed,int* sideState,int sideCapacity,Limit limit)
 {
     const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count) return;
     const int2 range=ranges[query];if(range.y<=0) return;
     const int vertex=subset?subset[query]:query;
+    const bool limited=limiting(limit);const Limit* sideLimit=limited?&limit:nullptr;
     const Map point=maps[vertex];const V p=positions[vertex];const bool incidentVertex=incident[vertex]!=0;
     bool movingPoint=movingRigid(point);for(int j=0;j<4;++j) movingPoint|=point.nodes[j]>=0;
     if(incidentVertex&&!movingPoint) return;
-    const Box queryBox=sweptPoint(p,motion[vertex]);
+    const Box queryBox=sweptPoint(p,motion[vertex]);SideScan scan;
     for(int i=0;i<range.y;++i)
     {
         const Bvh node=tree[candidates[range.x+i]];
+        if(limited) vertexPlane(nodes,maps,positions,tris,motion,limit,vertex,point,p,incidentVertex,clippable(nodes,point),node.body,node.triangle,previous,sides,sideState,sideCapacity);
         if(boxesApart(queryBox,sweptTriangle(positions,motion,tris[node.triangle]),margin)) continue;
-        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,node.body,node.triangle);
+        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,node.body,node.triangle,previous,sides,sideUsed,sideState,sideCapacity,sides&&!sideLimit?&scan:nullptr,sideLimit);
+    }
+    for(int i=0;i<scan.deferredCount;++i)
+    {
+        scan.forced=scan.settle(i,(static_cast<unsigned long long>(vertex)<<32)|unsigned(scan.triangle[i]),sides,sideState,sideCapacity);
+        testVertexFace(nodes,maps,positions,tris,motion,cache,contactCount,capacity,failure,margin,vertex,point,p,incidentVertex,scan.body[i],scan.triangle[i],previous,sides,sideUsed,sideState,sideCapacity,&scan,sideLimit);
     }
 }
 // Largest shift of any moving surface point's swept segment since the lists were built.
@@ -1079,9 +1425,105 @@ __device__ __forceinline__ bool adjacentTriangles(const Map* maps,const Tri& ta,
     bool adjacent=false;for(int k=0;k<3;++k) adjacent|=adjacentPoint(maps[ta.v[k]],tb,maps);
     return adjacent;
 }
+// Largest separation of two triangles over the SAT axes, and the axis along which A approaches B.
+__device__ bool apartInPlane(const V* a,const V* b,V an,V bn)
+{
+    const auto apart=[&](V u)
+    {
+        const float n2=dot(u,u);if(n2<1.e-20f) return false;
+        float alo=dot(u,a[0]),ahi=alo,blo=dot(u,b[0]),bhi=blo;
+        for(int k=1;k<3;++k) { const float ap=dot(u,a[k]),bp=dot(u,b[k]);alo=fminf(alo,ap);ahi=fmaxf(ahi,ap);blo=fminf(blo,bp);bhi=fmaxf(bhi,bp); }
+        return blo>ahi||alo>bhi;
+    };
+    for(int i=0;i<3;++i)
+        if(apart(cross(a[(i+1)%3]-a[i],an))||apart(cross(b[(i+1)%3]-b[i],bn))) return true;
+    return false;
+}
+__device__ float separatingAxis(const V* a,const V* b,V an,V bn,V& axis)
+{
+    float best=-3.402823466e38f;axis=an;
+    const auto consider=[&](V u)
+    {
+        float alo=dot(u,a[0]),ahi=alo,blo=dot(u,b[0]),bhi=blo;
+        for(int k=1;k<3;++k) { const float ap=dot(u,a[k]),bp=dot(u,b[k]);alo=fminf(alo,ap);ahi=fmaxf(ahi,ap);blo=fminf(blo,bp);bhi=fmaxf(bhi,bp); }
+        if(blo-ahi>best) { best=blo-ahi;axis=u; }
+        if(alo-bhi>best) { best=alo-bhi;axis=u*-1.f; }
+    };
+    consider(an);consider(bn);
+    const V ae[3]={a[1]-a[0],a[2]-a[0],a[2]-a[1]},be[3]={b[1]-b[0],b[2]-b[0],b[2]-b[1]};
+    for(int i=0;i<3;++i) for(int j=0;j<3;++j)
+    {
+        const V u=cross(ae[i],be[j]);const float n2=dot(u,u);
+        if(n2<=1.e-8f*dot(ae[i],ae[i])*dot(be[j],be[j])) continue;
+        consider(u*rsqrtf(n2));
+    }
+    return best;
+}
+// The plane between a moving triangle and a face, for the triangle and, when the face is soft, for the face. Edges crossing
+// between the vertices are covered here. The separating axis holds on either side.
+// A static corner against a moving face, for the face's points. Static corners are not queried as points, and a triangle pair
+// bounds only its least overlap, which stays small sideways while a corner pokes deep into a large face.
+__device__ void cornerPlane(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const V* motion,const Limit& limit,
+    int corner,int triangle,const V* previous,const SideEntry* sides,const int* sideState,int sideCapacity)
+{
+    const Tri t=tris[triangle];const V p=positions[corner];
+    const V a=positions[t.v[0]],b=positions[t.v[1]],c=positions[t.v[2]];
+    V n=cross(b-a,c-a);const float n2=dot(n,n);if(n2<1.e-20f) return;
+    n=n*rsqrtf(n2);
+    const float height=dot(p-a,n);
+    const V w=closestWeights(p,a,b,c);const V delta=(a*w.x+b*w.y+c*w.z)-p;float gap=sqrtf(dot(delta,delta));
+    if(gap>2*limit.radius+triangleMotion(motion,t)) return;
+    V direction=delta*(1.f/fmaxf(gap,1.e-30f));
+    const bool over=overFace(w);
+    // Beside the face the corner meets an edge, which the triangle pairs bound; their directions would differ corner by corner
+    // and fill the points' slots near finely meshed parts.
+    if(!over&&gap>=.01f*limit.allowance&&cornerPlanes<2) return;
+    const int side=sides&&over?limitSide((static_cast<unsigned long long>(corner)<<32)|unsigned(triangle),dot(delta,n)<=0?gap:-gap,
+        faceHeight(previous[corner],previous[t.v[0]],previous[t.v[1]],previous[t.v[2]]),sides,sideState,sideCapacity,limit.band,limit.front):
+        over&&height<=-limit.front?-1:1;
+    const float own=over?height*float(side):gap;
+    // An overlapping corner gets no deeper; left free, it would sink past front and then be held on the far side.
+    if(over||gap<.01f*limit.allowance) { direction=n*-float(side);gap=own; }
+    for(int k=0;k<3;++k) if(clippable(nodes,maps[t.v[k]]))
+        addPlane(limit.vertexPlanes,limit.vertexPlaneCounts,limit.vertexIso,limit.vertexSlots,t.v[k],direction*-1.f,planeBudget(.9f,gap,limit.allowance),
+            motionLength(motion[t.v[k]])+2*limit.radius);
+}
+__device__ void trianglePlane(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const V* motion,const Limit& limit,
+    int indexA,const Tri& ta,int body,const V* a,V an,bool softA,int bodyB,int triangle,const V* previous,const SideEntry* sides,const int* sideState,int sideCapacity)
+{
+    Tri tb=tris[triangle];
+    if(body==bodyB&&adjacentTriangles(maps,ta,tb)) return;
+    const bool movingB=movingTriangle(tb,maps,nodes);
+    if(movingB&&triangle<indexA) return;
+    const V b[3]={positions[tb.v[0]],positions[tb.v[1]],positions[tb.v[2]]};
+    V bn=cross(b[1]-b[0],b[2]-b[0]);const float n2=dot(bn,bn);if(n2<1.e-20f) return;
+    bn=bn*rsqrtf(n2);
+    if(cornerPlanes&&softA&&!movingB) for(int k=0;k<3;++k) cornerPlane(nodes,maps,positions,tris,motion,limit,tb.v[k],indexA,previous,sides,sideState,sideCapacity);
+    // Nearly coplanar, every edge cross lies along the normal, so triangles side by side would look overlapping and give a
+    // plane against the face beside the one the triangle lies on. Apart within the plane, the faces it is over bound it.
+    if(!movingB&&fabsf(dot(an,bn))>.999f&&apartInPlane(a,b,an,bn)) return;
+    V axis;float gap=separatingAxis(a,b,an,bn,axis);
+    // Against a static solid, an axis into it holds a triangle lying on the face inside: the least overlap of nearly coplanar
+    // triangles, or the separation of one sunk just below the face. Its depth below the face's plane pushes it out instead.
+    // A triangle across the face, e.g. cut by a sheet's edge, keeps its least overlap: both faces' normals would wedge it.
+    if(!movingB&&dot(axis,bn)>0&&dot(an,bn)<-.9f)
+    {
+        float depth=dot(a[0]-b[0],bn);for(int k=1;k<3;++k) depth=fminf(depth,dot(a[k]-b[0],bn));
+        const V centre=(a[0]+a[1]+a[2])*(1.f/3.f);
+        if(gap<0||(depth<0&&depth>-limit.front&&overFace(closestWeights(centre,b[0],b[1],b[2])))) { gap=depth;axis=bn*-1.f; }
+    }
+    // A shallow overlap keeps its least-overlap axis so it gets no deeper; a deep one has no reliable direction.
+    if(gap<-limit.front) return;
+    bool softB=false;for(int k=0;k<3;++k) softB|=clippable(nodes,maps[tb.v[k]]);
+    if(softA) addPlane(limit.trianglePlanes,limit.trianglePlaneCounts,limit.triangleIso,limit.triangleSlots,indexA,axis,planeBudget(movingB?.45f:.9f,gap,limit.allowance),
+        triangleMotion(motion,ta)+2*limit.radius);
+    if(softB) addPlane(limit.trianglePlanes,limit.trianglePlaneCounts,limit.triangleIso,limit.triangleSlots,triangle,axis*-1.f,planeBudget(.45f,gap,limit.allowance),
+        triangleMotion(motion,tb)+2*limit.radius);
+}
 // Triangle-pair test of one leaf, shared by the tree search and the listed candidates; keeps the four closest pairs.
 __device__ __forceinline__ void testTrianglePair(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const V* motion,float margin,
-    int indexA,const Tri& ta,int body,const V* a,V an,float motionA,int bodyB,int triangle,Contact* best,float* distances,int& found)
+    int indexA,const Tri& ta,int body,const V* a,V an,float motionA,int bodyB,int triangle,Contact* best,float* distances,int& found,
+    const V* previous,SideEntry* sides,int* sideUsed,int* sideState,int sideCapacity,SideScan* scan,const Limit* sideLimit)
 {
     Tri tb=tris[triangle];bool dynamicB=movingTriangle(tb,maps,nodes);
     if(body==bodyB&&adjacentTriangles(maps,ta,tb)) return;
@@ -1089,11 +1531,33 @@ __device__ __forceinline__ void testTrianglePair(const Node* nodes,const Map* ma
     if(dynamicB&&triangle<indexA) return;
     V b[3]={positions[tb.v[0]],positions[tb.v[1]],positions[tb.v[2]]};
     V bn=cross(b[1]-b[0],b[2]-b[0]);float n2=dot(bn,bn);if(n2<1.e-20f) return;
-    if(!dynamicB&&dot((a[0]+a[1]+a[2])*(1.f/3.f)-b[0],bn)<0) return;
-    bn=bn*rsqrtf(n2);
+    int side=1;
+    if(!dynamicB&&sides&&sideLimit)
+    {
+        const unsigned long long key=(1ull<<63)|(static_cast<unsigned long long>(indexA)<<32)|unsigned(triangle);
+        const V centroid=(a[0]+a[1]+a[2])*(1.f/3.f),before=(previous[ta.v[0]]+previous[ta.v[1]]+previous[ta.v[2]])*(1.f/3.f);
+        side=limitSide(key,faceHeight(centroid,b[0],b[1],b[2]),faceHeight(before,previous[tb.v[0]],previous[tb.v[1]],previous[tb.v[2]]),sides,sideState,sideCapacity,
+            sideLimit->band,sideLimit->front);
+        // Behind the face but beyond its edge is around the corner of a solid, not on the face's back.
+        if(side<0&&!insideTriangle(centroid,b[0],b[1],b[2])) return;
+    }
+    else if(!dynamicB&&sides&&legacySides&&!(scan&&scan->forced))
+    {
+        const V centroid=(a[0]+a[1]+a[2])*(1.f/3.f),before=(previous[ta.v[0]]+previous[ta.v[1]]+previous[ta.v[2]])*(1.f/3.f);
+        const V previousB[3]={previous[tb.v[0]],previous[tb.v[1]],previous[tb.v[2]]};
+        bool crossedFace;int adoptedFrom,adoptedInfo=0;
+        side=pairSide((1ull<<63)|(static_cast<unsigned long long>(indexA)<<32)|unsigned(triangle),centroid,before,b,previousB,sides,sideUsed,sideState,sideCapacity,body,bodyB,crossedFace,adoptedFrom,adoptedInfo);
+        if(scan&&crossedFace) scan->markCrossed(bodyB);
+        if(scan&&adoptedFrom&&scan->defer(triangle,bodyB,adoptedFrom,adoptedInfo)) return;
+    }
+    else if(!dynamicB&&legacySides&&scan&&scan->forced) side=scan->forced;
+    if(!dynamicB&&dot((a[0]+a[1]+a[2])*(1.f/3.f)-b[0],bn)*float(side)<0) return;
+    bn=bn*(rsqrtf(n2)*float(side));
     const float reach=margin+motionA+triangleMotion(motion,tb);
     float separation=triangleSeparation(a,b,an,bn,reach);
     if(separation>=reach) return;
+    // Only pairs in contact range keep their side, or the table would fill with every listed face.
+    if(!dynamicB&&sides&&sideLimit) keepSide((1ull<<63)|(static_cast<unsigned long long>(indexA)<<32)|unsigned(triangle),side,sides,sideUsed,sideState,sideCapacity);
     V wa=corner(0),wb=corner(0),normal=bn;
     // Keep the four closest; replace the farthest only once all four slots hold candidates.
     int slot;
@@ -1105,7 +1569,7 @@ __device__ __forceinline__ void testTrianglePair(const Node* nodes,const Map* ma
 extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,
     const Bvh* tree,const Box* boxes,Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,
     const unsigned long long* disabledPairs,int disabledPairCount,const int* selfBodies,int selfBodyCount,const int2* filters,int filterCount,const V* motion,
-    const int* subset,const int2* ranges)
+    const int* subset,const int2* ranges,const V* previous,SideEntry* sides,int* sideUsed,int* sideState,int sideCapacity,Limit limit)
 {
     int indexA=blockIdx.x*blockDim.x+threadIdx.x;if(indexA>=count||(ranges&&ranges[indexA].y>=0)) return;if(subset) indexA=subset[indexA];
     Tri ta=tris[indexA];if(!movingTriangle(ta,maps,nodes)) return;
@@ -1115,18 +1579,27 @@ extern "C" __global__ void discoverTriangleContacts(const Node* nodes,const Map*
     an=an*rsqrtf(dot(an,an));
     Box bound=sweptTriangle(positions,motion,ta);
     int body=maps[ta.v[0]].body,stack[64],top=0;stack[top++]=0;
-    Contact best[4];float distances[4]={0,0,0,0};int found=0;
+    const bool limited=limiting(limit),softA=limited&&(clippable(nodes,maps[ta.v[0]])||clippable(nodes,maps[ta.v[1]])||clippable(nodes,maps[ta.v[2]]));
+    const Limit* sideLimit=limited?&limit:nullptr;
+    const float reach=limited?fmaxf(margin,limit.radius):margin;
+    Contact best[4];float distances[4]={0,0,0,0};int found=0;SideScan scan;
     while(top)
     {
         int index=stack[--top];Bvh node=tree[index];Box box=boxes[index];
-        if(pairDisabled(node.body,body,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount)||bound.high.x<box.low.x-margin||bound.low.x>box.high.x+margin||
-            bound.high.y<box.low.y-margin||bound.low.y>box.high.y+margin||bound.high.z<box.low.z-margin||bound.low.z>box.high.z+margin) continue;
+        if(pairDisabled(node.body,body,disabledPairs,disabledPairCount,selfBodies,selfBodyCount,filters,filterCount)||bound.high.x<box.low.x-reach||bound.low.x>box.high.x+reach||
+            bound.high.y<box.low.y-reach||bound.low.y>box.high.y+reach||bound.high.z<box.low.z-reach||bound.low.z>box.high.z+reach) continue;
         if(node.triangle<0)
         {
             if(top>61) { atomicExch(failure,2);return; }
             stack[top++]=node.left;stack[top++]=node.right;continue;
         }
-        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,node.body,node.triangle,best,distances,found);
+        if(limited) trianglePlane(nodes,maps,positions,tris,motion,limit,indexA,ta,body,a,an,softA,node.body,node.triangle,previous,sides,sideState,sideCapacity);
+        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,node.body,node.triangle,best,distances,found,previous,sides,sideUsed,sideState,sideCapacity,sides&&!sideLimit?&scan:nullptr,sideLimit);
+    }
+    for(int i=0;i<scan.deferredCount;++i)
+    {
+        scan.forced=scan.settle(i,(1ull<<63)|(static_cast<unsigned long long>(indexA)<<32)|unsigned(scan.triangle[i]),sides,sideState,sideCapacity);
+        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,scan.body[i],scan.triangle[i],best,distances,found,previous,sides,sideUsed,sideState,sideCapacity,&scan,sideLimit);
     }
     for(int i=0;i<found;++i)
     {
@@ -1145,11 +1618,29 @@ extern "C" __global__ void listTriangleCandidates(const Map* maps,const V* posit
     const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count||!searchState[0]) return;
     const Tri ta=tris[subset?subset[query]:query];
     listLeaves(tree,boxes,sweptTriangle(positions,motion,ta),maps[ta.v[0]].body,margin+skin,failure,disabledPairs,disabledPairCount,
-        selfBodies,selfBodyCount,filters,filterCount,ranges,query,candidates,candidateCapacity,searchState,TriangleAdjacent{maps,tris,ta});
+        selfBodies,selfBodyCount,filters,filterCount,ranges,query,candidates,candidateCapacity,searchState,TriangleAdjacent{maps,tris,ta},query);
+}
+// The listed triangle pairs' limit planes, one thread per pair: a query near many small faces would hold up its whole warp.
+extern "C" __global__ void triangleCandidatePlanes(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,const V* motion,
+    const int* subset,const int* candidates,int capacity,const int* searchState,const V* previous,const SideEntry* sides,const int* sideState,int sideCapacity,Limit limit)
+{
+    if(!limiting(limit)||!pairPlanes) return;
+    const int total=min(searchState[1],capacity);
+    for(int entry=blockIdx.x*blockDim.x+threadIdx.x;entry<total;entry+=gridDim.x*blockDim.x)
+    {
+        const int query=candidates[capacity+entry];if(query<0) continue;
+        const int indexA=subset?subset[query]:query;const Tri ta=tris[indexA];if(!movingTriangle(ta,maps,nodes)) continue;
+        const V a[3]={positions[ta.v[0]],positions[ta.v[1]],positions[ta.v[2]]};
+        V an=cross(a[1]-a[0],a[2]-a[0]);if(dot(an,an)<1.e-20f) continue;
+        an=an*rsqrtf(dot(an,an));
+        const bool softA=clippable(nodes,maps[ta.v[0]])||clippable(nodes,maps[ta.v[1]])||clippable(nodes,maps[ta.v[2]]);
+        const Bvh node=tree[candidates[entry]];
+        trianglePlane(nodes,maps,positions,tris,motion,limit,indexA,ta,maps[ta.v[0]].body,a,an,softA,node.body,node.triangle,previous,sides,sideState,sideCapacity);
+    }
 }
 extern "C" __global__ void testTriangleCandidates(const Node* nodes,const Map* maps,const V* positions,const Tri* tris,const Bvh* tree,
     Contact* cache,int* contactCount,int capacity,int count,float margin,int* failure,const V* motion,const int* subset,
-    const int2* ranges,const int* candidates)
+    const int2* ranges,const int* candidates,const V* previous,SideEntry* sides,int* sideUsed,int* sideState,int sideCapacity,Limit limit)
 {
     const int query=blockIdx.x*blockDim.x+threadIdx.x;if(query>=count) return;
     const int2 range=ranges[query];if(range.y<=0) return;
@@ -1160,12 +1651,23 @@ extern "C" __global__ void testTriangleCandidates(const Node* nodes,const Map* m
     V an=cross(a[1]-a[0],a[2]-a[0]);if(dot(an,an)<1.e-20f) return;
     an=an*rsqrtf(dot(an,an));
     const Box bound=sweptTriangle(positions,motion,ta);const int body=maps[ta.v[0]].body;
-    Contact best[4];float distances[4]={0,0,0,0};int found=0;
+    const Limit* sideLimit=limiting(limit)?&limit:nullptr;
+    Contact best[4];float distances[4]={0,0,0,0};int found=0;SideScan scan;
     for(int i=0;i<range.y;++i)
     {
         const Bvh node=tree[candidates[range.x+i]];
+        if(sideLimit&&!pairPlanes)
+        {
+            const bool softA=clippable(nodes,maps[ta.v[0]])||clippable(nodes,maps[ta.v[1]])||clippable(nodes,maps[ta.v[2]]);
+            trianglePlane(nodes,maps,positions,tris,motion,limit,indexA,ta,body,a,an,softA,node.body,node.triangle,previous,sides,sideState,sideCapacity);
+        }
         if(boxesApart(bound,sweptTriangle(positions,motion,tris[node.triangle]),margin)) continue;
-        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,node.body,node.triangle,best,distances,found);
+        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,node.body,node.triangle,best,distances,found,previous,sides,sideUsed,sideState,sideCapacity,sides&&!sideLimit?&scan:nullptr,sideLimit);
+    }
+    for(int i=0;i<scan.deferredCount;++i)
+    {
+        scan.forced=scan.settle(i,(1ull<<63)|(static_cast<unsigned long long>(indexA)<<32)|unsigned(scan.triangle[i]),sides,sideState,sideCapacity);
+        testTrianglePair(nodes,maps,positions,tris,motion,margin,indexA,ta,body,a,an,motionA,scan.body[i],scan.triangle[i],best,distances,found,previous,sides,sideUsed,sideState,sideCapacity,&scan,sideLimit);
     }
     for(int i=0;i<found;++i)
     {
@@ -1292,7 +1794,7 @@ extern "C" __global__ void refineTriangleContacts(const Node* nodes,const Map* m
                 {
                     c.state|=32; // Complete singular triangle witnesses in a separate kernel.
                 }
-                else if(!movingTriangle(tb,maps,nodes)&&dot(normal,cross(positions[tb.v[1]]-positions[tb.v[0]],positions[tb.v[2]]-positions[tb.v[0]]))<0) c.state=4;
+                else if(!movingTriangle(tb,maps,nodes)&&dot(normal,c.normal)<0) c.state=4;
                 else
                 {
                     c.normal=normal;
@@ -1410,6 +1912,16 @@ extern "C" __global__ void prepareContacts(const Node* nodes,const Tet* tets,con
         cache[i]=c;
     }
 }
+// TEMPORARY SWITCH: BT_GPU_XPBD_VELOCITY_ADHESION=1, the velocity pass may pull a contact back by its gap.
+__device__ int velocityAdhesion;
+// The velocity pass's error for a contact with this gap and normal velocity: approach beyond closing the gap within dt. A separating
+// contact only loses its separating velocity: pulling it back by the gap would turn the impulse the position iterations built up,
+// e.g. against a stiff push the motion limit then held off, into speed toward the face.
+__device__ float velocityError(float gap,float normalVelocity,float dt)
+{
+    const float C=fmaxf(0.f,gap)/dt+normalVelocity;
+    return velocityAdhesion||C<=0?C:fmaxf(normalVelocity,0.f);
+}
 extern "C" __global__ void countContacts(const Node* nodes,const V* accumulated,const Map* maps,const Tri* tris,Contact* cache,
     const int* contactCount,int capacity,int* references,float clearance,int velocityOnly,float dt)
 {
@@ -1423,7 +1935,7 @@ extern "C" __global__ void countContacts(const Node* nodes,const V* accumulated,
             V velocity={0,0,0};for(int j=0;j<used;++j) velocity=velocity+nodeVelocity(nodes[ids[j]])*weights[j];
             if(rigidIndex(c.simA)>=0) velocity=velocity+rigidVelocity(c.simA);
             if(rigidIndex(c.simB)>=0) velocity=velocity-rigidVelocity(c.simB);
-            C=fmaxf(0.f,C)/dt+dot(velocity,c.normal);
+            C=velocityError(C,dot(velocity,c.normal),dt);
         }
         if(C>=0&&!(c.state&2)&&c.impulse<=0) continue;
         if(c.state&1) cache[i].state|=2;
@@ -1449,7 +1961,7 @@ extern "C" __global__ void solveContacts(const Node* nodes,const V* accumulated,
             // Match PhysX: remove only velocity that closes the remaining gap within dt.
             if(rigidIndex(c.simA)>=0) velocity=velocity+rigidVelocity(c.simA);
             if(rigidIndex(c.simB)>=0) velocity=velocity-rigidVelocity(c.simB);
-            C=fmaxf(0.f,C)/dt+dot(velocity,c.normal);
+            C=velocityError(C,dot(velocity,c.normal),dt);
         }
         if(C>=0&&!(c.state&2)&&c.impulse<=0) continue;
         for(int j=0;j<used;++j) denominator+=weights[j]*weights[j]*nodes[ids[j]].w*references[ids[j]];
@@ -1496,6 +2008,18 @@ extern "C" __global__ void solveContacts(const Node* nodes,const V* accumulated,
         for(int j=0;j<used;++j) if(references[ids[j]]>0) add(corrections+ids[j],correction*(weights[j]*nodes[ids[j]].w));
     }
 }
+// Penetration at the end of a step: the deepest contact's depth in [2] (float bits).
+__device__ int penetrationStats[8];
+extern "C" __global__ void measurePenetration(const Node* nodes,const V* accumulated,const Map* maps,const Tri* tris,const Contact* cache,const int* contactCount,int capacity)
+{
+    int count=min(*contactCount,capacity);
+    for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=blockDim.x*gridDim.x)
+    {
+        Contact c=cache[i];if(c.state&4) continue;
+        float C=separation(c,nodes,accumulated,maps,tris);
+        if(C<0) atomicMax(penetrationStats+2,__float_as_int(-C));
+    }
+}
 extern "C" __global__ void applyContactVelocities(Node* nodes,const V* corrections,int count)
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count) addVelocity(nodes[i],corrections[i]);
@@ -1504,6 +2028,257 @@ extern "C" __global__ void applyContacts(Node* nodes,const V* corrections,V* acc
 {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
     addPosition(nodes[i],corrections[i]);addVelocity(nodes[i],corrections[i]*(1.f/dt));accumulated[i]=accumulated[i]+corrections[i];
+}
+extern "C" __global__ void clearPlanes(Limit limit,int vertexCount,int triangleCount)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<vertexCount)
+    {
+        // Only the slots the last search filled were claimed; the rest stayed free since allocation.
+        const int used=min(limit.vertexPlaneCounts[i],limitPlanes);limit.vertexPlaneCounts[i]=0;limit.vertexIso[i]=3.402823466e38f;
+        for(int j=0;j<used;++j) limit.vertexPlanes[size_t(i)*limitPlanes+j].budget=__uint_as_float(freePlane);
+    }
+    if(i<triangleCount)
+    {
+        const int used=min(limit.trianglePlaneCounts[i],limitPlanes);limit.trianglePlaneCounts[i]=0;limit.triangleIso[i]=3.402823466e38f;
+        for(int j=0;j<used;++j) limit.trianglePlanes[size_t(i)*limitPlanes+j].budget=__uint_as_float(freePlane);
+    }
+}
+extern "C" __global__ void fillSlots(const int* moving,int count,int* slots)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count) slots[moving[i]]=i;
+}
+__device__ V nodeShift(const Node& n,const Node& s) { return (n.p-s.p)+(n.pLow-s.pLow); }
+// A surface point's nodes and their motion since the search. A bound is kept by scaling the motion of the nodes that move
+// the point toward it; nodes moving it away only help, so a smallest factor per node keeps every bound at once.
+// A rigid point moves with one body, scaled back as a whole (applyRigidLimit).
+struct PointMotion
+{
+    int ids[4];float w[4];V d[4];int count=0,rigid=-1;V shift;unsigned* rigidFactors;
+    __device__ PointMotion(const Node* nodes,const Node* start,const Map& m,unsigned* rigidFactors):rigidFactors(rigidFactors)
+    {
+        if(rigidIndex(m)>=0) { if(activeRigids[rigidIndex(m)].w>0) { rigid=rigidIndex(m);shift=rigidDelta(m); } return; }
+        for(int j=0;j<4;++j) if(m.nodes[j]>=0&&nodes[m.nodes[j]].w>0)
+            { ids[count]=m.nodes[j];w[count]=m.weights[j];d[count]=nodeShift(nodes[m.nodes[j]],start[m.nodes[j]]);++count; }
+    }
+    __device__ bool moves() const { return count||rigid>=0; }
+    // The factor's lowest bit marks a clip by the cap alone, which keeps the velocity: only an obstacle takes it back.
+    // An obstacle plane the point as a whole keeps to is left alone: the positive terms alone overstate the approach when
+    // nodes cancel, and scaling them would freeze a point the projection already took back.
+    __device__ float plane(V direction,float budget,unsigned* factors,bool cap=false,unsigned long long* normals=nullptr,unsigned ref=0) const
+    {
+        if(normals&&rigid>=0) return 2.f;
+        float approach=rigid>=0?fmaxf(0.f,dot(direction,shift)):0.f,net=rigid>=0?dot(direction,shift):0.f;
+        for(int k=0;k<count;++k) { approach+=fmaxf(0.f,w[k]*dot(direction,d[k]));net+=w[k]*dot(direction,d[k]); }
+        if(approach<=budget||(netExempt&&!cap&&net<=fmaxf(budget,0.f))) return 2.f;
+        const unsigned t=cap?__float_as_uint(fmaxf(budget,0.f)/approach)|1u:__float_as_uint(fmaxf(budget,0.f)/approach)&~1u;
+        if(normals)
+        {
+            const unsigned long long key=(static_cast<unsigned long long>(t)<<32)|ref;
+            for(int k=0;k<count;++k) if(w[k]*dot(direction,d[k])>0) atomicMin(normals+ids[k],key);
+            return __uint_as_float(t);
+        }
+        if(rigid>=0) atomicMin(rigidFactors+rigid,t);
+        for(int k=0;k<count;++k) if(w[k]*dot(direction,d[k])>0) atomicMin(factors+ids[k],t);
+        return __uint_as_float(t);
+    }
+    // Takes the approach beyond the budget back along the plane normal, shared by the nodes like a contact correction, so
+    // motion along the plane is kept. Nodes average the requests of all their points; the cap's requests keep the velocity.
+    __device__ float project(V direction,float budget,V* sums,int* counts,V* rigidSums,int* rigidCounts,bool cap=false) const
+    {
+        float approach=rigid>=0?dot(direction,shift):0.f,weight=rigid>=0?1.f:0.f,inward=rigid>=0?fmaxf(dot(direction,shift),0.f):0.f;
+        for(int k=0;k<count;++k) { approach+=w[k]*dot(direction,d[k]);weight+=w[k]*w[k];inward+=fmaxf(w[k]*dot(direction,d[k]),0.f); }
+        if(approach<=budget||weight<=0) return 0.f;
+        const int request=cap?0x10000:1;
+        // Split by approach: the nodes moving in take back a share of their own motion along the normal, so a light node
+        // pulled into an obstacle is taken back itself instead of its neighbours. What is already inside is pushed by weight.
+        const float excess=approach-budget,share=projectByApproach&&inward>0?fminf(excess/inward,1.f):0.f,rest=excess-share*inward;
+        const V c=direction*(-rest/weight);
+        if(rigid>=0) { const float in=fmaxf(dot(direction,shift),0.f);add(rigidSums+rigid,c-direction*(share*in));atomicAdd(rigidCounts+rigid,request); }
+        for(int k=0;k<count;++k)
+        {
+            const float along=dot(direction,d[k]);
+            add(sums+ids[k],c*w[k]-(w[k]*along>0?direction*(share*along):V{0,0,0}));atomicAdd(counts+ids[k],request);
+        }
+        return excess;
+    }
+    __device__ float isotropic(float budget,unsigned* factors) const
+    {
+        float motion=rigid>=0?sqrtf(dot(shift,shift)):0.f;
+        for(int k=0;k<count;++k) motion+=fabsf(w[k])*sqrtf(dot(d[k],d[k]));
+        if(motion<=budget) return 2.f;
+        const unsigned t=__float_as_uint(fmaxf(budget,0.f)/motion)&~1u;
+        if(rigid>=0) atomicMin(rigidFactors+rigid,t);
+        for(int k=0;k<count;++k) if(dot(d[k],d[k])>0) atomicMin(factors+ids[k],t);
+        return __uint_as_float(t);
+    }
+};
+// Overlap planes in opposite directions, e.g. from both faces of a sheet whose edge cuts a soft triangle, ask for motion both
+// ways at once and would hold it where it is. They are left out, and the contacts push it out of the overlap.
+__device__ bool contradicted(const Plane* own,int count,int j)
+{
+    if(!(own[j].budget<0)) return false;
+    for(int k=0;k<count;++k) if(k!=j&&own[k].budget<0&&dot(own[j].direction,own[k].direction)<-.5f) return true;
+    return false;
+}
+// Parts: 1 the obstacle planes, 2 the cap, 3 both. The cap's requests would dilute the obstacles' in the node averages.
+extern "C" __global__ void projectVertexMotion(const Node* nodes,const Node* start,const Map* maps,const V* motion,const int* moving,int count,
+    Limit limit,V* sums,int* counts,V* rigidSums,int* rigidCounts,int parts)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count||!limiting(limit)) return;
+    const int planes=parts&1?min(limit.vertexPlaneCounts[i],limitPlanes):0;if(!planes&&!(parts&2)) return;
+    const int v=moving[i];const PointMotion point(nodes,start,maps[v],limit.rigidFactors);if(!point.moves()) return;
+    for(int j=0;j<planes;++j)
+    {
+        const Plane* own=limit.vertexPlanes+size_t(i)*limitPlanes;const Plane plane=own[j];
+        if(contradicted(own,planes,j)) continue;
+        point.project(plane.direction,plane.budget,sums,counts,rigidSums,rigidCounts);
+    }
+    if(!(parts&2)) return;
+    const V m=motion[v];const float cap=.9f*limit.radius;
+    point.project({1,0,0},fmaxf(m.x,0.f)+cap,sums,counts,rigidSums,rigidCounts,true);point.project({-1,0,0},fmaxf(-m.x,0.f)+cap,sums,counts,rigidSums,rigidCounts,true);
+    point.project({0,1,0},fmaxf(m.y,0.f)+cap,sums,counts,rigidSums,rigidCounts,true);point.project({0,-1,0},fmaxf(-m.y,0.f)+cap,sums,counts,rigidSums,rigidCounts,true);
+    point.project({0,0,1},fmaxf(m.z,0.f)+cap,sums,counts,rigidSums,rigidCounts,true);point.project({0,0,-1},fmaxf(-m.z,0.f)+cap,sums,counts,rigidSums,rigidCounts,true);
+}
+extern "C" __global__ void projectTriangleMotion(const Node* nodes,const Node* start,const Map* maps,const Tri* tris,const int* moving,int count,
+    Limit limit,V* sums,int* counts,V* rigidSums,int* rigidCounts)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count||!limiting(limit)) return;
+    const int planes=min(limit.trianglePlaneCounts[i],limitPlanes);if(!planes) return;
+    const Tri t=tris[moving[i]];
+    for(int k=0;k<3;++k)
+    {
+        const PointMotion point(nodes,start,maps[t.v[k]],limit.rigidFactors);
+        for(int j=0;j<planes;++j)
+        {
+            const Plane* own=limit.trianglePlanes+size_t(i)*limitPlanes;const Plane plane=own[j];
+            if(contradicted(own,planes,j)) continue;
+            point.project(plane.direction,plane.budget,sums,counts,rigidSums,rigidCounts);
+        }
+    }
+}
+// Applies the averaged projection requests like a contact correction; an obstacle's also takes back the velocity toward it.
+extern "C" __global__ void applyProjection(Node* nodes,V* sums,int* counts,V* accumulated,int count,float dt,int* stats)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const int requests=counts[i];if(!requests) return;
+    const V c=sums[i]*(1.f/float((requests&0xffff)+(requests>>16)));sums[i]={0,0,0};counts[i]=0;
+    Node n=nodes[i];const float length=sqrtf(dot(c,c));if(n.w<=0||length<=0) return;
+    addPosition(n,c);
+    const V u=c*(1.f/length);const float along=dot(nodeVelocity(n),u);
+    if(along<0&&((requests&0xffff)||!capKeepsVelocity)) addVelocity(n,u*fminf(-along,length/dt));
+    nodes[i]=n;accumulated[i]=accumulated[i]+c;
+    noteCapClip(length,!(requests&0xffff));
+}
+extern "C" __global__ void applyRigidProjection(Rigid* bodies,V* sums,int* counts,int count,float dt)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const int requests=counts[i];if(!requests) return;
+    const V c=sums[i]*(1.f/float((requests&0xffff)+(requests>>16)));sums[i]={0,0,0};counts[i]=0;
+    Rigid r=bodies[i];const float length=sqrtf(dot(c,c));if(r.w<=0||length<=0) return;
+    compensatedAdd(r.p,r.pLow,c);
+    const V u=c*(1.f/length);const float along=dot(r.v,u);
+    if(along<0&&(requests&0xffff)) r.v=r.v+u*fminf(-along,length/dt);
+    bodies[i]=r;
+}
+// With normals, each node keeps its tightest plane and the clip takes back motion along it only (applyNormalLimit), so a point
+// the projection could not hold still slides; the scalar pass after it catches what that leaves, e.g. a point in a wedge.
+constexpr unsigned trianglePlaneRef=0x40000000u,capRef=0x80000000u;
+extern "C" __global__ void limitVertexMotion(const Node* nodes,const Node* start,const Map* maps,const V* motion,const int* moving,int count,
+    Limit limit,unsigned* factors,unsigned long long* normals)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count||!limiting(limit)) return;
+    const int v=moving[i];const PointMotion point(nodes,start,maps[v],limit.rigidFactors);if(!point.moves()) return;
+    const int planes=min(limit.vertexPlaneCounts[i],limitPlanes);
+    const Plane* own=limit.vertexPlanes+size_t(i)*limitPlanes;
+    for(int j=0;j<planes;++j)
+    {
+        const Plane plane=own[j];
+        if(contradicted(own,planes,j)) continue;
+        point.plane(plane.direction,fmaxf(plane.budget,0.f)+limit.slack+(normals?0.f:freezeSlack),factors,false,normals,unsigned(size_t(i)*limitPlanes+j));
+    }
+    if(!normals) point.isotropic(limit.vertexIso[i]+limit.slack,factors);
+    // Faces the search did not list lie beyond the radius around the point's swept box.
+    const V m=motion[v];const float cap=.9f*limit.radius;
+    point.plane({1,0,0},fmaxf(m.x,0.f)+cap,factors,true,normals,capRef|0);point.plane({-1,0,0},fmaxf(-m.x,0.f)+cap,factors,true,normals,capRef|1);
+    point.plane({0,1,0},fmaxf(m.y,0.f)+cap,factors,true,normals,capRef|2);point.plane({0,-1,0},fmaxf(-m.y,0.f)+cap,factors,true,normals,capRef|3);
+    point.plane({0,0,1},fmaxf(m.z,0.f)+cap,factors,true,normals,capRef|4);point.plane({0,0,-1},fmaxf(-m.z,0.f)+cap,factors,true,normals,capRef|5);
+}
+extern "C" __global__ void limitTriangleMotion(const Node* nodes,const Node* start,const Map* maps,const Tri* tris,const int* moving,int count,
+    Limit limit,unsigned* factors,unsigned long long* normals)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count||!limiting(limit)) return;
+    const int index=moving[i];const int planes=min(limit.trianglePlaneCounts[i],limitPlanes);const float iso=limit.triangleIso[i];
+    if(!planes&&iso>=3.e38f) return;
+    const Tri t=tris[index];
+    for(int k=0;k<3;++k)
+    {
+        const PointMotion point(nodes,start,maps[t.v[k]],limit.rigidFactors);
+        const Plane* own=limit.trianglePlanes+size_t(i)*limitPlanes;
+        for(int j=0;j<planes;++j)
+        {
+            const Plane plane=own[j];
+            if(contradicted(own,planes,j)) continue;
+            point.plane(plane.direction,fmaxf(plane.budget,0.f)+limit.slack+(normals?0.f:freezeSlack),factors,false,normals,trianglePlaneRef|unsigned(size_t(i)*limitPlanes+j));
+        }
+        if(!normals) point.isotropic(iso+limit.slack,factors);
+    }
+}
+// Scales a node's motion along its tightest plane by that plane's factor, like a contact correction.
+extern "C" __global__ void applyNormalLimit(Node* nodes,const Node* start,unsigned long long* normals,Limit limit,V* accumulated,int count,float dt,int* stats)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const unsigned long long key=normals[i];if(key==~0ull) return;
+    normals[i]=~0ull;
+    const unsigned bits=unsigned(key>>32),ref=unsigned(key);const float t=__uint_as_float(bits);if(t>=1.f) return;
+    V direction;
+    if(ref&capRef) { const int axis=int(ref&7u);direction={axis/2==0?1.f:0.f,axis/2==1?1.f:0.f,axis/2==2?1.f:0.f};if(axis&1) direction=direction*-1.f; }
+    else if(ref&trianglePlaneRef) direction=limit.trianglePlanes[ref&~trianglePlaneRef].direction;
+    else direction=limit.vertexPlanes[ref].direction;
+    Node n=nodes[i];if(n.w<=0) return;
+    const V c=direction*((t-1.f)*dot(nodeShift(n,start[i]),direction));const float length=sqrtf(dot(c,c));
+    if(length<=0) return;
+    addPosition(n,c);
+    const V u=c*(1.f/length);const float along=dot(nodeVelocity(n),u);
+    if(along<0&&(!(bits&1u)||!capKeepsVelocity)) addVelocity(n,u*fminf(-along,length/dt));
+    nodes[i]=n;accumulated[i]=accumulated[i]+c;
+    atomicMax(stats+3,__float_as_int(length));noteCapClip(length,(ref&capRef)!=0);
+}
+// Takes back the clipped motion like a contact correction, and the velocity toward it without reversing it.
+extern "C" __global__ void applyMotionLimit(Node* nodes,const Node* start,unsigned* factors,V* accumulated,int count,float dt,int* stats)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const unsigned bits=factors[i];const float t=__uint_as_float(bits);if(t>=1.f) return;
+    factors[i]=__float_as_uint(1.f);
+    Node n=nodes[i];if(n.w<=0) return;
+    const V c=nodeShift(n,start[i])*(t-1.f);const float length=sqrtf(dot(c,c));
+    if(length<=0) return;
+    addPosition(n,c);
+    const V u=c*(1.f/length);const float along=dot(nodeVelocity(n),u);
+    if(along<0&&(!(bits&1u)||!capKeepsVelocity)) addVelocity(n,u*fminf(-along,length/dt));
+    nodes[i]=n;accumulated[i]=accumulated[i]+c;
+    atomicMax(stats+3,__float_as_int(length));noteCapClip(length,bits&1u);
+}
+// Scales a rigid's translation and rotation since the search back by its factor, and takes back the approaching velocity.
+extern "C" __global__ void applyRigidLimit(Rigid* bodies,unsigned* factors,int count,float dt,int* stats)
+{
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count) return;
+    const unsigned bits=factors[i];const float t=__uint_as_float(bits);if(t>=1.f) return;
+    factors[i]=__float_as_uint(1.f);
+    Rigid r=bodies[i];const Rigid s=startRigids[i];if(r.w<=0) return;
+    const V c=((r.p-s.p)+(r.pLow-s.pLow))*(t-1.f);compensatedAdd(r.p,r.pLow,c);
+    Q turn=qmul(r.q,qconj(s.q));if(turn.w<0) turn={-turn.x,-turn.y,-turn.z,-turn.w};
+    const V axis={turn.x,turn.y,turn.z};const float sine=sqrtf(dot(axis,axis));
+    const V angle=sine>1.e-12f?axis*(2.f*atan2f(sine,turn.w)/sine):axis*2.f;
+    r.q=advance(s.q,angle*t);
+    const auto slow=[dt](V& velocity,V back)
+    {
+        const float length=sqrtf(dot(back,back));if(length<=0) return;
+        const V u=back*(1.f/length);const float along=dot(velocity,u);
+        if(along<0) velocity=velocity+u*fminf(-along,length/dt);
+    };
+    if(!(bits&1u)||!capKeepsVelocity) { slow(r.v,c);slow(r.omega,angle*(t-1.f)); }
+    bodies[i]=r;
 }
 extern "C" __global__ void embed(const Node* nodes,const Tet* tets,int tetCount,const V* points,Map* maps,
     int count,int begin,int end,int body,int* failure)

@@ -1,9 +1,14 @@
 #include "device_types.h"
 #include "xpbd_ptx.h"
 #include <cuda.h>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <numeric>
@@ -11,6 +16,8 @@
 #include <vector>
 #include <array>
 #include <map>
+#include <unordered_map>
+#include <utility>
 
 namespace
 {
@@ -72,8 +79,19 @@ struct State
     CUfunction prepareContacts=nullptr;
     CUfunction refineTriangleContacts=nullptr,completeTriangleContacts=nullptr;
     CUfunction discoverVolumeContacts=nullptr;
+    CUfunction clearSides=nullptr,startSides=nullptr,swapSides=nullptr;
+    CUfunction limitVertexMotion=nullptr,limitTriangleMotion=nullptr,applyMotionLimit=nullptr,clearPlanes=nullptr,applyRigidLimit=nullptr,applyNormalLimit=nullptr;
+    CUdeviceptr limitNormals=0;
+    // TEMPORARY SWITCH: BT_GPU_XPBD_NORMAL_CLIP=0 clips a node's whole motion, not only along its tightest plane.
+    static inline const bool normalClip=[]{const char* v=std::getenv("BT_GPU_XPBD_NORMAL_CLIP");return !v||std::string(v)!="0";}();
+    // TEMPORARY SWITCH: normal clip passes; a node in an inside corner needs one per face, each taking its tightest plane.
+    static inline const int normalPasses=[]{const char* v=std::getenv("BT_GPU_XPBD_NORMAL_PASSES");return v?std::atoi(v):3;}();
+    // TEMPORARY SWITCH: BT_GPU_XPBD_PROJECTION_PASSES, projection passes before the clip factors.
+    static inline const int projectionPasses=[]{const char* v=std::getenv("BT_GPU_XPBD_PROJECTION_PASSES");return v?std::atoi(v):2;}();
+    CUfunction projectVertexMotion=nullptr,projectTriangleMotion=nullptr,applyProjection=nullptr,applyRigidProjection=nullptr;
+    CUdeviceptr projectionSums=0,projectionCounts=0,rigidProjectionSums=0,rigidProjectionCounts=0;
     CUfunction measureShift=nullptr,decideSearch=nullptr,recordSearch=nullptr;
-    CUfunction listVertexCandidates=nullptr,testVertexCandidates=nullptr,listTriangleCandidates=nullptr,testTriangleCandidates=nullptr;
+    CUfunction listVertexCandidates=nullptr,testVertexCandidates=nullptr,listTriangleCandidates=nullptr,testTriangleCandidates=nullptr,triangleCandidatePlanes=nullptr;
     CUdeviceptr volumeBodies=0;
     int volumeCount=0;
     CUdeviceptr tetBodies=0;
@@ -124,6 +142,51 @@ struct State
     }
     CUdeviceptr contactCache=0,contactCount=0,references=0;
     int contactCapacity=1048576;
+    // Contact sidedness: surface positions at the last discovery and two pair-side tables (see pairSide in kernels.cu);
+    // the backup holds them at the start of a step that may be rolled back.
+    CUdeviceptr previousPositions=0,sides=0,sideUsed=0,sideState=0,sidesBackup=0,sideUsedBackup=0,sideStateBackup=0,previousBackup=0;
+    int sideCapacity=0;
+    bool sidedness=[]{const char* value=std::getenv("BT_GPU_XPBD_CONTACT_SIDEDNESS");return value&&std::string(value)!="0";}();
+    // TEMPORARY SWITCH: motion limit (see Limit in kernels.cu), 1 on every step (default), 0 off, 2 only to repeat a step the
+    // depth check rejected. Node positions at the last search, the planes it found, a factor per node and the device-side on flag.
+    // Read from the process environment: the C runtime's copy misses changes made after this library loaded.
+    int motionLimit=[]
+    {
+#ifdef _WIN32
+        char value[16]={};return GetEnvironmentVariableA("BT_GPU_XPBD_MOTION_LIMIT",value,sizeof(value))?std::atoi(value):1;
+#else
+        const char* value=std::getenv("BT_GPU_XPBD_MOTION_LIMIT");return value?std::atoi(value):1;
+#endif
+    }();
+    CUdeviceptr limitStart=0,limitFactors=0,limitStats=0,limitFlag=0,vertexPlanes=0,vertexPlaneCounts=0,vertexIso=0;
+    CUdeviceptr trianglePlanes=0,trianglePlaneCounts=0,triangleIso=0,rigidFactors=0,vertexSlots=0,triangleSlots=0;
+    struct LimitArgs { CUdeviceptr vertexPlanes,vertexPlaneCounts,vertexIso,trianglePlanes,trianglePlaneCounts,triangleIso,rigidFactors,vertexSlots,triangleSlots,flag;
+        float radius,front,allowance,band,slack; };
+    // TEMPORARY SWITCH: BT_GPU_XPBD_LIMIT_SLACK=1 adds slack to the clip factors (see planeBudget in kernels.cu).
+    static inline const bool limitSlack=[]{const char* v=std::getenv("BT_GPU_XPBD_LIMIT_SLACK");return v&&std::string(v)=="1";}();
+    CUfunction fillSlots=nullptr;
+    // Plane storage for the moving points and triangles, after each partition of the surface.
+    bool allocatePlanes(int vertices,int triangles)
+    {
+        for(auto p:{vertexPlanes,vertexPlaneCounts,vertexIso,trianglePlanes,trianglePlaneCounts,triangleIso}) if(p) cuMemFree(p);
+        vertexPlanes=vertexPlaneCounts=vertexIso=trianglePlanes=trianglePlaneCounts=triangleIso=0;
+        constexpr size_t planeBytes=16*16; // limitPlanes planes of 16 bytes (kernels.cu)
+        vertices=std::max(vertices,1);triangles=std::max(triangles,1);
+        return check(cuMemAlloc(&vertexPlanes,size_t(vertices)*planeBytes))&&check(cuMemAlloc(&vertexPlaneCounts,size_t(vertices)*4))&&
+            check(cuMemAlloc(&vertexIso,size_t(vertices)*4))&&check(cuMemAlloc(&trianglePlanes,size_t(triangles)*planeBytes))&&
+            check(cuMemAlloc(&trianglePlaneCounts,size_t(triangles)*4))&&check(cuMemAlloc(&triangleIso,size_t(triangles)*4))&&
+            // Every slot free: a budget of freePlane (kernels.cu addPlane), the directions unread until claimed.
+            check(cuMemsetD32(vertexPlanes,0x7fc00000u,size_t(vertices)*planeBytes/4))&&check(cuMemsetD32(trianglePlanes,0x7fc00000u,size_t(triangles)*planeBytes/4))&&
+            check(cuMemsetD32(vertexPlaneCounts,0,size_t(vertices)))&&check(cuMemsetD32(trianglePlaneCounts,0,size_t(triangles)));
+    }
+    LimitArgs limitArgs() const
+    {
+        if(!motionLimit) return {};
+        // Unlisted faces lie beyond the margin and half the skin; a point deeper than three margins is on a solid's far side.
+        return {vertexPlanes,vertexPlaneCounts,vertexIso,trianglePlanes,trianglePlaneCounts,triangleIso,rigidFactors,vertexSlots,triangleSlots,limitFlag,
+            margin+(searchSkin>0?.5f*searchSkin:5*margin),3*margin,.25f*margin,.5f*margin,limitSlack?.25f*margin:0.f};
+    }
+    bool setLimit(bool on) { return !limitFlag||check(cuMemsetD32Async(limitFlag,on?1:0,1,stream)); }
     // Candidate lists of the step's contact searches (see decideSearch in kernels.cu): per query ranges into candidates,
     // each moving point's swept segment when they were built, and the device-side search state.
     CUdeviceptr candidates=0,vertexRanges=0,triangleRanges=0,searchBuilt=0,searchState=0;
@@ -132,6 +195,7 @@ struct State
     static constexpr float searchSkinMargins=10;
     float searchSkin=0;
     // Lists must be rebuilt after anything moves outside the measured points or the pairs that may collide change.
+    float acceptedPenetration=0; // Reference for penetration over the tolerance (see step).
     bool invalidateSearch() { return !searchState||check(cuMemsetD32Async(searchState+2*sizeof(int),0,1,stream)); }
     int count=0;
     int vertexCount=0,triangleCount=0,treeCount=0;
@@ -182,6 +246,12 @@ struct State
         if(volumeBodies) cuMemFree(volumeBodies);volumeBodies=0;volumeCount=0;
         for(auto p:{maps,positions,triangles,tree,leaves,boxes,ready,corrections,contactCache,contactCount,references,motion,candidates,searchState}) if(p) cuMemFree(p);
         contactCache=contactCount=references=motion=candidates=searchState=0;
+        for(auto p:{previousPositions,sides,sideUsed,sideState,sidesBackup,sideUsedBackup,sideStateBackup,previousBackup}) if(p) cuMemFree(p);
+        for(auto p:{limitStart,limitFactors,limitNormals,limitStats,limitFlag,vertexPlanes,vertexPlaneCounts,vertexIso,trianglePlanes,trianglePlaneCounts,triangleIso,rigidFactors,vertexSlots,triangleSlots,
+            projectionSums,projectionCounts,rigidProjectionSums,rigidProjectionCounts}) if(p) cuMemFree(p);
+        limitStart=limitFactors=limitNormals=limitStats=limitFlag=vertexPlanes=vertexPlaneCounts=vertexIso=trianglePlanes=trianglePlaneCounts=triangleIso=rigidFactors=vertexSlots=triangleSlots=0;
+        projectionSums=projectionCounts=rigidProjectionSums=rigidProjectionCounts=0;
+        previousPositions=sides=sideUsed=sideState=sidesBackup=sideUsedBackup=sideStateBackup=previousBackup=0;sideCapacity=0;
         maps=positions=triangles=tree=leaves=boxes=ready=corrections=0;vertexCount=triangleCount=treeCount=0;
         clearPartition();
     }
@@ -195,6 +265,22 @@ struct State
         if(g.exec) cuGraphExecDestroy(g.exec);
         if(g.graph) cuGraphDestroy(g.graph);
         g.exec=nullptr;g.graph=nullptr;
+    }
+    // Pairs a filter change exposes may already overlap: the next discovery gives new pairs the front, as without history.
+    bool forgetSides() { return !sideState||check(cuMemsetD32Async(sideState+3*sizeof(int),0,1,stream)); }
+    size_t sideBytes() const { return size_t(2)*sideCapacity*16; }
+    size_t sideUsedBytes() const { return size_t(2)*sideCapacity*sizeof(int); }
+    bool backupSides()
+    {
+        return !sides||(check(cuMemcpyDtoDAsync(sidesBackup,sides,sideBytes(),stream))&&check(cuMemcpyDtoDAsync(sideUsedBackup,sideUsed,sideUsedBytes(),stream))&&
+            check(cuMemcpyDtoDAsync(sideStateBackup,sideState,4*sizeof(int),stream))&&
+            check(cuMemcpyDtoDAsync(previousBackup,previousPositions,size_t(vertexCount)*sizeof(gpu::btGpuXpbdVec),stream)));
+    }
+    bool restoreSides()
+    {
+        return !sides||(check(cuMemcpyDtoDAsync(sides,sidesBackup,sideBytes(),stream))&&check(cuMemcpyDtoDAsync(sideUsed,sideUsedBackup,sideUsedBytes(),stream))&&
+            check(cuMemcpyDtoDAsync(sideState,sideStateBackup,4*sizeof(int),stream))&&
+            check(cuMemcpyDtoDAsync(previousPositions,previousBackup,size_t(vertexCount)*sizeof(gpu::btGpuXpbdVec),stream)));
     }
     bool copy(CUdeviceptr& p,const void* source,size_t size)
     {
@@ -294,6 +380,20 @@ void* create(int ordinal)
            s->check(cuModuleGetFunction(&s->refineTriangleContacts,s->module,"refineTriangleContacts")) &&
            s->check(cuModuleGetFunction(&s->completeTriangleContacts,s->module,"completeTriangleContacts")) &&
            s->check(cuModuleGetFunction(&s->discoverVolumeContacts,s->module,"discoverVolumeContacts")) &&
+           s->check(cuModuleGetFunction(&s->clearSides,s->module,"clearSides")) &&
+           s->check(cuModuleGetFunction(&s->limitVertexMotion,s->module,"limitVertexMotion")) &&
+           s->check(cuModuleGetFunction(&s->projectVertexMotion,s->module,"projectVertexMotion")) &&
+           s->check(cuModuleGetFunction(&s->projectTriangleMotion,s->module,"projectTriangleMotion")) &&
+           s->check(cuModuleGetFunction(&s->applyProjection,s->module,"applyProjection")) &&
+           s->check(cuModuleGetFunction(&s->applyRigidProjection,s->module,"applyRigidProjection")) &&
+           s->check(cuModuleGetFunction(&s->limitTriangleMotion,s->module,"limitTriangleMotion")) &&
+           s->check(cuModuleGetFunction(&s->applyMotionLimit,s->module,"applyMotionLimit")) &&
+           s->check(cuModuleGetFunction(&s->applyNormalLimit,s->module,"applyNormalLimit")) &&
+           s->check(cuModuleGetFunction(&s->clearPlanes,s->module,"clearPlanes")) &&
+           s->check(cuModuleGetFunction(&s->fillSlots,s->module,"fillSlots")) &&
+           s->check(cuModuleGetFunction(&s->applyRigidLimit,s->module,"applyRigidLimit")) &&
+           s->check(cuModuleGetFunction(&s->startSides,s->module,"startSides")) &&
+           s->check(cuModuleGetFunction(&s->swapSides,s->module,"swapSides")) &&
            s->check(cuModuleGetFunction(&s->measureShift,s->module,"measureShift")) &&
            s->check(cuModuleGetFunction(&s->decideSearch,s->module,"decideSearch")) &&
            s->check(cuModuleGetFunction(&s->recordSearch,s->module,"recordSearch")) &&
@@ -301,6 +401,7 @@ void* create(int ordinal)
            s->check(cuModuleGetFunction(&s->testVertexCandidates,s->module,"testVertexCandidates")) &&
            s->check(cuModuleGetFunction(&s->listTriangleCandidates,s->module,"listTriangleCandidates")) &&
            s->check(cuModuleGetFunction(&s->testTriangleCandidates,s->module,"testTriangleCandidates")) &&
+           s->check(cuModuleGetFunction(&s->triangleCandidatePlanes,s->module,"triangleCandidatePlanes")) &&
            s->check(cuModuleGetFunction(&s->countContacts,s->module,"countContacts")) &&
            s->check(cuModuleGetFunction(&s->solveContacts,s->module,"solveContacts")) &&
            s->check(cuModuleGetFunction(&s->applyContacts,s->module,"applyContacts")) &&
@@ -453,6 +554,13 @@ bool partitionSurface(State& s)
     void* childArgs[]={&s.tree,&s.ready,&s.movingChildren,&s.treeCount};
     if(!s.launch(s.countMovingChildren,s.treeCount,childArgs)) return 0;
     s.movingVertexCount=counts[0];s.queriedVertexCount=counts[1];s.volumeVertexCount=counts[2];s.movingLeafCount=counts[3];
+    if(s.motionLimit)
+    {
+        void* vertexArgs[]={&s.movingVertices,&s.movingVertexCount,&s.vertexSlots};void* triangleArgs[]={&s.movingTriangles,&s.movingLeafCount,&s.triangleSlots};
+        if(!s.allocatePlanes(counts[0],counts[3])||!s.check(cuMemsetD32Async(s.vertexSlots,0xffffffff,s.vertexCount,s.stream))||
+           !s.check(cuMemsetD32Async(s.triangleSlots,0xffffffff,std::max(s.triangleCount,1),s.stream))||
+           !s.launch(s.fillSlots,s.movingVertexCount,vertexArgs)||!s.launch(s.fillSlots,s.movingLeafCount,triangleArgs)) return 0;
+    }
     if(s.searchState&&((counts[1]&&!s.check(cuMemAlloc(&s.vertexRanges,size_t(counts[1])*sizeof(int)*2)))||
        (counts[3]&&!s.check(cuMemAlloc(&s.triangleRanges,size_t(counts[3])*sizeof(int)*2)))||
        (counts[0]&&!s.check(cuMemAlloc(&s.searchBuilt,size_t(counts[0])*2*sizeof(gpu::btGpuXpbdVec))))||!s.invalidateSearch())) return 0;
@@ -464,7 +572,7 @@ bool refreshSurface(State& s)
 {
     CUdeviceptr all=0;unsigned char* waitForBoth=nullptr;
     void* skinArgs[]={&s.nodes,&s.maps,&s.positions,&all,&s.vertexCount};
-    void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&all,&s.vertexCount,&s.speculativeDt,&s.speculativeGravity};
+    void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&all,&s.vertexCount,&s.speculativeDt,&s.speculativeGravity,&s.forces,&s.springs,&s.springCount};
     void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.leaves,&s.boxes,&s.ready,&s.triangleCount,&s.motion,&waitForBoth};
     if(!s.launch(s.skin,s.vertexCount,skinArgs)||!s.launch(s.speculate,s.vertexCount,speculateArgs)||
        !s.check(cuMemsetD32Async(s.ready,0,s.treeCount,s.stream))||!s.launch(s.refit,s.triangleCount,refitArgs)||!s.invalidateSearch()) return 0;
@@ -489,6 +597,7 @@ int bodyFilters(void* value,int count,const gpu::btGpuXpbdBodyFilter* filters)
         s.bodyFilters=replacement;s.bodyFilterCount=count;
     }
     else if(count&&!s.check(cuMemcpyHtoD(s.bodyFilters,filters,count*sizeof(*filters)))) return 0;
+    if(!s.forgetSides()) return 0;
     if(!s.invalidateSearch()) return 0;
     s.contactsReady=false;
     s.hostBodyFilters.clear();if(count) s.hostBodyFilters.assign(filters,filters+count);
@@ -507,6 +616,7 @@ int disabledPairs(void* value,int count,const gpu::btGpuXpbdDisabledPair* pairs)
         keys.push_back((static_cast<unsigned long long>(a)<<32)|static_cast<unsigned int>(b));
     }
     std::sort(keys.begin(),keys.end());keys.erase(std::unique(keys.begin(),keys.end()),keys.end());
+    if(!s.forgetSides()) return 0;
     if(!s.invalidateSearch()) return 0;
     s.contactsReady=false;
     if(keys.size()==size_t(s.disabledPairCount))
@@ -538,6 +648,63 @@ int friction(void* value,int count,const float* coefficients)
     s.clearGraph();
     if(s.friction) cuMemFree(s.friction);
     s.friction=replacement;s.frictionCount=count;return 1;
+}
+// The kernels take cross(b-a,c-a) as a face's outward normal, but CAD obstacles can come wound inside out. Beside such a sheet
+// a point reads as inside it, so contacts push it in and then hold it there. Closed obstacle shells enclosing a negative volume
+// are turned around; soft surfaces come from tetrahedra and are left as they are.
+std::pair<int,int> orientObstacleShells(const std::vector<gpu::btGpuXpbdVec>& points,const gpu::btGpuXpbdSurfaceVertex* vertices,
+    std::vector<gpu::btGpuXpbdSurfaceTriangle>& triangles)
+{
+    // Static triangles arrive unindexed, so corners weld by body and exact position.
+    struct Key { int body;unsigned x,y,z;bool operator==(const Key&) const=default; };
+    struct Hash { size_t operator()(const Key& k) const { return std::hash<unsigned long long>{}((static_cast<unsigned long long>(k.x)*0x9E3779B97F4A7C15ull)^(k.y*0xC2B2AE3D27D4EB4Full)^(k.z*0x165667B19E3779F9ull)^unsigned(k.body)); } };
+    std::unordered_map<Key,int,Hash> weld;std::vector<int> corner(triangles.size()*3,-1),parent;
+    const auto bits=[](float f){unsigned u;std::memcpy(&u,&f,sizeof(u));return u;};
+    const auto find=[&](int x){while(parent[size_t(x)]!=x) x=parent[size_t(x)]=parent[size_t(parent[size_t(x)])];return x;};
+    for(size_t t=0;t<triangles.size();++t)
+    {
+        bool obstacle=true;for(int id:triangles[t].vertices) obstacle&=vertices[id].nodes[0]<0;
+        if(!obstacle) continue;
+        for(int j=0;j<3;++j)
+        {
+            const int id=triangles[t].vertices[j];const auto& p=points[size_t(id)];
+            const auto [found,added]=weld.try_emplace(Key{vertices[id].body,bits(p.x),bits(p.y),bits(p.z)},int(parent.size()));
+            if(added) parent.push_back(found->second);
+            corner[t*3+size_t(j)]=found->second;
+        }
+        parent[size_t(find(corner[t*3+1]))]=find(corner[t*3]);parent[size_t(find(corner[t*3+2]))]=find(corner[t*3]);
+    }
+    std::unordered_map<unsigned long long,int> edges;
+    const auto edge=[](int a,int b){return (static_cast<unsigned long long>(unsigned(a))<<32)|unsigned(b);};
+    for(size_t t=0;t<triangles.size();++t) if(corner[t*3]>=0) for(int j=0;j<3;++j) ++edges[edge(corner[t*3+size_t(j)],corner[t*3+size_t(j+1)%3])];
+    struct Shell { double volume=0;int edges=0,paired=0,repeated=0;gpu::btGpuXpbdVec reference{};bool referenced=false; };
+    std::unordered_map<int,Shell> shells;
+    for(size_t t=0;t<triangles.size();++t)
+    {
+        if(corner[t*3]<0) continue;
+        auto& shell=shells[find(corner[t*3])];
+        const auto& a=points[size_t(triangles[t].vertices[0])];const auto& b=points[size_t(triangles[t].vertices[1])];const auto& c=points[size_t(triangles[t].vertices[2])];
+        if(!shell.referenced) { shell.reference=a;shell.referenced=true; }
+        const auto& r=shell.reference;
+        const double ax=a.x-r.x,ay=a.y-r.y,az=a.z-r.z,bx=b.x-r.x,by=b.y-r.y,bz=b.z-r.z,cx=c.x-r.x,cy=c.y-r.y,cz=c.z-r.z;
+        shell.volume+=(ax*(by*cz-bz*cy)+ay*(bz*cx-bx*cz)+az*(bx*cy-by*cx))/6;
+        for(int j=0;j<3;++j)
+        {
+            const int a0=corner[t*3+size_t(j)],b0=corner[t*3+size_t(j+1)%3];
+            ++shell.edges;shell.paired+=edges.contains(edge(b0,a0));shell.repeated+=edges[edge(a0,b0)]>1;
+        }
+    }
+    // Half the edges paired is enough, as CAD tessellations leave cracks along their seams. A shell wound both ways has no inside.
+    const auto inverted=[](const Shell& shell){return shell.volume<0&&2*shell.paired>=shell.edges&&100*shell.repeated<=shell.edges;};
+    int flippedShells=0,flippedTriangles=0;
+    for(auto& [root,shell]:shells) flippedShells+=inverted(shell);
+    for(size_t t=0;t<triangles.size();++t)
+    {
+        if(corner[t*3]<0) continue;
+        const auto& shell=shells[find(corner[t*3])];
+        if(inverted(shell)) { std::swap(triangles[t].vertices[1],triangles[t].vertices[2]);++flippedTriangles; }
+    }
+    return {flippedShells,flippedTriangles};
 }
 int surface(void* value,int vertexCount,const gpu::btGpuXpbdSurfaceVertex* vertices,int triangleCount,
     const gpu::btGpuXpbdSurfaceTriangle* triangles,float margin,float clearance)
@@ -575,6 +742,9 @@ int surface(void* value,int vertexCount,const gpu::btGpuXpbdSurfaceVertex* verti
         }
         points[i]=p;
     }
+    std::vector<gpu::btGpuXpbdSurfaceTriangle> oriented(triangles,triangles+triangleCount);
+    orientObstacleShells(points,vertices,oriented);
+    triangles=oriented.data();
     std::vector<int> incident(vertexCount,0),vertexTriangles(vertexCount,-1);
     std::map<int,std::pair<int,int>> notificationTriangleRanges;
     for(int i=0;i<triangleCount;++i)
@@ -712,8 +882,53 @@ int surface(void* value,int vertexCount,const gpu::btGpuXpbdSurfaceVertex* verti
     if(!s.check(cuMemAlloc(&s.contactCache,s.contactCapacity*176))||!s.check(cuMemAlloc(&s.contactCount,sizeof(int)))||!s.check(cuMemAlloc(&s.references,s.count*sizeof(int)))||
        !s.check(cuMemAlloc(&s.motion,size_t(vertexCount)*sizeof(gpu::btGpuXpbdVec))))
     { s.clearSurface();return 0; }
+    if(s.sidedness||s.motionLimit)
+    {
+        CUdeviceptr legacy=0;size_t legacyBytes=0;const int legacySides=s.sidedness;
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"legacySides"))||!s.check(cuMemcpyHtoD(legacy,&legacySides,sizeof(int)))) { s.clearSurface();return 0; }
+        static const int capKeepsVelocity=[]{const char* v=std::getenv("BT_GPU_XPBD_CAP_VELOCITY");return v&&std::string(v)=="1"?1:0;}();
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"capKeepsVelocity"))||!s.check(cuMemcpyHtoD(legacy,&capKeepsVelocity,sizeof(int)))) { s.clearSurface();return 0; }
+        static const int projectByApproach=[]{const char* v=std::getenv("BT_GPU_XPBD_PROJECT_BLAME");return v&&std::string(v)=="0"?0:1;}();
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"projectByApproach"))||!s.check(cuMemcpyHtoD(legacy,&projectByApproach,sizeof(int)))) { s.clearSurface();return 0; }
+        static const int cornerPlanes=[]{const char* v=std::getenv("BT_GPU_XPBD_CORNER_PLANES");return v?std::atoi(v):1;}(); // 2: also corners beside the face
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"cornerPlanes"))||!s.check(cuMemcpyHtoD(legacy,&cornerPlanes,sizeof(int)))) { s.clearSurface();return 0; }
+        static const float freezeSlack=[]{const char* v=std::getenv("BT_GPU_XPBD_FREEZE_SLACK");return v?float(std::atof(v)):.005f;}(); // TEMPORARY SWITCH, scene units
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"freezeSlack"))||!s.check(cuMemcpyHtoD(legacy,&freezeSlack,sizeof(float)))) { s.clearSurface();return 0; }
+        static const int evictLoosest=[]{const char* v=std::getenv("BT_GPU_XPBD_EVICT_PLANES");return v&&std::string(v)=="0"?0:1;}();
+        static const int netExempt=[]{const char* v=std::getenv("BT_GPU_XPBD_NET_EXEMPT");return v&&std::string(v)=="0"?0:1;}();
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"netExempt"))||!s.check(cuMemcpyHtoD(legacy,&netExempt,sizeof(int)))) { s.clearSurface();return 0; }
+        static const int velocityAdhesion=[]{const char* v=std::getenv("BT_GPU_XPBD_VELOCITY_ADHESION");return v&&std::string(v)=="1"?1:0;}();
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"velocityAdhesion"))||!s.check(cuMemcpyHtoD(legacy,&velocityAdhesion,sizeof(int)))) { s.clearSurface();return 0; }
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"evictLoosest"))||!s.check(cuMemcpyHtoD(legacy,&evictLoosest,sizeof(int)))) { s.clearSurface();return 0; }
+        static const int pairPlanes=[]{const char* v=std::getenv("BT_GPU_XPBD_PAIR_PLANES");return v&&std::string(v)=="0"?0:1;}();
+        if(!s.check(cuModuleGetGlobal(&legacy,&legacyBytes,s.module,"pairPlanes"))||!s.check(cuMemcpyHtoD(legacy,&pairPlanes,sizeof(int)))) { s.clearSurface();return 0; }
+        // At most one side per contact; twice the contact capacity keeps the probe sequences short.
+        s.sideCapacity=1;while(s.sideCapacity<2*s.contactCapacity) s.sideCapacity*=2;
+        const int sideState[4]={0,0,0,0};
+        if(!s.copy(s.previousPositions,points.data(),points.size()*sizeof(points[0]))||!s.copy(s.sideState,sideState,sizeof(sideState))||
+           !s.check(cuMemAlloc(&s.sides,s.sideBytes()))||!s.check(cuMemAlloc(&s.sideUsed,s.sideUsedBytes()))||!s.check(cuMemsetD8(s.sides,0xff,s.sideBytes()))||
+           !s.check(cuMemAlloc(&s.sidesBackup,s.sideBytes()))||!s.check(cuMemAlloc(&s.sideUsedBackup,s.sideUsedBytes()))||
+           !s.check(cuMemAlloc(&s.sideStateBackup,4*sizeof(int)))||!s.check(cuMemAlloc(&s.previousBackup,points.size()*sizeof(points[0]))))
+        { s.clearSurface();return 0; }
+    }
+    if(s.motionLimit)
+    {
+        const int stats[6]={0,0x3f800000,0,0,0,0};const int flag=s.motionLimit==1;
+        if(!s.check(cuMemAlloc(&s.limitStart,size_t(s.count)*sizeof(gpu::btGpuXpbdNode)))||!s.check(cuMemAlloc(&s.limitFactors,size_t(s.count)*4))||
+           !s.check(cuMemsetD32(s.limitFactors,0x3f800000,size_t(s.count)))||
+           !s.check(cuMemAlloc(&s.limitNormals,size_t(s.count)*8))||!s.check(cuMemsetD32(s.limitNormals,0xffffffffu,size_t(s.count)*2))||!s.copy(s.limitStats,stats,sizeof(stats))||!s.copy(s.limitFlag,&flag,sizeof(flag))||
+           !s.check(cuMemAlloc(&s.vertexSlots,size_t(vertexCount)*4))||!s.check(cuMemAlloc(&s.triangleSlots,size_t(std::max(triangleCount,1))*4))||
+           !s.check(cuMemAlloc(&s.rigidFactors,size_t(std::max(s.rigidCount,1))*4))||
+           !s.check(cuMemAlloc(&s.projectionSums,size_t(s.count)*sizeof(gpu::btGpuXpbdVec)))||!s.check(cuMemsetD8(s.projectionSums,0,size_t(s.count)*sizeof(gpu::btGpuXpbdVec)))||
+           !s.check(cuMemAlloc(&s.projectionCounts,size_t(s.count)*4))||!s.check(cuMemsetD32(s.projectionCounts,0,size_t(s.count)))||
+           !s.check(cuMemAlloc(&s.rigidProjectionSums,size_t(std::max(s.rigidCount,1))*sizeof(gpu::btGpuXpbdVec)))||
+           !s.check(cuMemsetD8(s.rigidProjectionSums,0,size_t(std::max(s.rigidCount,1))*sizeof(gpu::btGpuXpbdVec)))||
+           !s.check(cuMemAlloc(&s.rigidProjectionCounts,size_t(std::max(s.rigidCount,1))*4))||!s.check(cuMemsetD32(s.rigidProjectionCounts,0,size_t(std::max(s.rigidCount,1))))||!s.check(cuMemsetD32(s.rigidFactors,0x3f800000,size_t(std::max(s.rigidCount,1)))))
+        { s.clearSurface();return 0; }
+    }
     s.searchSkin=State::searchSkinMargins*margin;
-    if(s.searchSkin>0&&(!s.check(cuMemAlloc(&s.candidates,size_t(s.candidateCapacity)*sizeof(int)))||
+    // Leaves, then their owners (kernels.cu listCandidates).
+    if(s.searchSkin>0&&(!s.check(cuMemAlloc(&s.candidates,2*size_t(s.candidateCapacity)*sizeof(int)))||
        !s.check(cuMemAlloc(&s.searchState,8*sizeof(int)))||!s.check(cuMemsetD32(s.searchState,0,8))))
     { s.clearSurface();return 0; }
     s.notificationTriangleRanges=std::move(notificationTriangleRanges);
@@ -983,6 +1198,7 @@ int selfCollision(void* value,int count,const int* bodies)
     std::vector<int> sorted;if(count) sorted.assign(bodies,bodies+count);
     for(int b:sorted) if(b<0) {s.error="Invalid self-collision body ID";return 0;}
     std::sort(sorted.begin(),sorted.end());sorted.erase(std::unique(sorted.begin(),sorted.end()),sorted.end());
+    if(!s.forgetSides()) return 0;
     if(!s.invalidateSearch()) return 0;
     s.contactsReady=false;
     if(sorted.size()==size_t(s.selfBodyCount))
@@ -1031,12 +1247,19 @@ bool resetRigidCorrections(State& s)
         s.check(cuMemsetD32Async(s.rigidTorqueImpulse,0,s.rigidCount*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))&&
         s.check(cuMemsetD32Async(s.rigidReferences,0,s.rigidCount,s.stream)));
 }
-// listed: the step's searches, which may reuse candidate lists; reports and diagnostics search the whole tree.
+// listed: may reuse the candidate lists, which hold every leaf in reach until a swept point moved half the skin.
 bool discoverSurfaceContacts(State& s,bool listed=false)
 {
     if(!s.vertexCount) return true;
             if(!updateSurface(s)||!s.check(cuMemsetD32Async(s.contactCount,0,1,s.stream))) return 0;
-            void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&s.speculativeDt,&s.speculativeGravity};
+            State::LimitArgs limit=s.limitArgs();
+            if(s.motionLimit)
+            {
+                void* clearArgs[]={&limit,&s.movingVertexCount,&s.movingLeafCount};
+                if(!s.check(cuMemcpyDtoDAsync(s.limitStart,s.nodes,size_t(s.count)*sizeof(gpu::btGpuXpbdNode),s.stream))||
+                   !s.launch(s.clearPlanes,std::max(s.movingVertexCount,s.movingLeafCount),clearArgs)) return 0;
+            }
+            void* speculateArgs[]={&s.nodes,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&s.speculativeDt,&s.speculativeGravity,&s.forces,&s.springs,&s.springCount};
             if(!s.launch(s.speculate,s.movingVertexCount,speculateArgs)) return 0;
             listed=listed&&s.searchState;
             CUdeviceptr vertexRanges=listed?s.vertexRanges:0,triangleRanges=listed?s.triangleRanges:0;
@@ -1049,19 +1272,30 @@ bool discoverSurfaceContacts(State& s,bool listed=false)
             }
             void* refitArgs[]={&s.positions,&s.triangles,&s.tree,&s.movingLeaves,&s.boxes,&s.ready,&s.movingLeafCount,&s.motion,&s.movingChildren};
             if(!s.launch(s.refit,s.movingLeafCount,refitArgs)) return 0;
-            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.queriedVertices,&vertexRanges};
-            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.movingTriangles,&triangleRanges};
+            void* contactArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.queriedVertices,&vertexRanges,&s.previousPositions,&s.sides,&s.sideUsed,&s.sideState,&s.sideCapacity,&limit};
+            void* triangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.movingTriangles,&triangleRanges,&s.previousPositions,&s.sides,&s.sideUsed,&s.sideState,&s.sideCapacity,&limit};
             void* listVertexArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.queriedVertexCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.queriedVertices,
                 &s.vertexRanges,&s.candidates,&s.candidateCapacity,&s.searchState,&s.searchSkin};
-            void* testVertexArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.motion,&s.queriedVertices,&s.vertexRanges,&s.candidates};
+            void* testVertexArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.queriedVertexCount,&s.margin,&s.failure,&s.incident,&s.motion,&s.queriedVertices,&s.vertexRanges,&s.candidates,&s.previousPositions,&s.sides,&s.sideUsed,&s.sideState,&s.sideCapacity,&limit};
             void* listTriangleArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.movingLeafCount,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.motion,&s.movingTriangles,
                 &s.triangleRanges,&s.candidates,&s.candidateCapacity,&s.searchState,&s.searchSkin};
-            void* testTriangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.motion,&s.movingTriangles,&s.triangleRanges,&s.candidates};
+            void* testTriangleArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.movingLeafCount,&s.margin,&s.failure,&s.motion,&s.movingTriangles,&s.triangleRanges,&s.candidates,&s.previousPositions,&s.sides,&s.sideUsed,&s.sideState,&s.sideCapacity,&limit};
+            if(s.sides)
+            {
+                void* clearArgs[]={&s.sides,&s.sideUsed,&s.sideState,&s.sideCapacity};void* stateArgs[]={&s.sideState};
+                if(!s.launch(s.clearSides,16384,clearArgs)||!s.launch(s.startSides,1,stateArgs)) return 0;
+            }
             // Lists are built before the tree search, which then knows which queries overflowed.
             if(listed&&!s.launch(s.listVertexCandidates,s.queriedVertexCount,listVertexArgs)) return 0;
             if(!s.launch(s.discoverContacts,s.queriedVertexCount,contactArgs)||(listed&&!s.launch(s.testVertexCandidates,s.queriedVertexCount,testVertexArgs))) return 0;
             if(listed&&!s.launch(s.listTriangleCandidates,s.movingLeafCount,listTriangleArgs)) return 0;
             if(!s.launch(s.discoverTriangleContacts,s.movingLeafCount,triangleArgs)||(listed&&!s.launch(s.testTriangleCandidates,s.movingLeafCount,testTriangleArgs))) return 0;
+            if(listed&&s.motionLimit)
+            {
+                void* planeArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.tree,&s.motion,&s.movingTriangles,&s.candidates,&s.candidateCapacity,&s.searchState,
+                    &s.previousPositions,&s.sides,&s.sideState,&s.sideCapacity,&limit};
+                if(!s.launch(s.triangleCandidatePlanes,65536,planeArgs)) return 0;
+            }
             void* volumeArgs[]={&s.maps,&s.positions,&s.triangles,&s.tree,&s.boxes,&s.incident,&s.volumeBodies,&s.volumeCount,&s.volumeVertexCount,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.disabledPairs,&s.disabledPairCount,&s.selfBodies,&s.selfBodyCount,&s.bodyFilters,&s.bodyFilterCount,&s.volumeVertices};
             if(!s.launch(s.discoverVolumeContacts,s.volumeVertexCount*s.volumeCount,volumeArgs)) return 0;
             void* refineArgs[]={&s.nodes,&s.maps,&s.positions,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.margin,&s.failure,&s.motion};
@@ -1071,6 +1305,12 @@ bool discoverSurfaceContacts(State& s,bool listed=false)
             int tetCount=s.batches.back();
             void* prepArgs[]={&s.nodes,&s.tets,&s.tetBodies,&tetCount,&s.remapOffsets,&s.remapTets,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity,&s.friction,&s.frictionCount};
             if(!s.launch(s.prepareContacts,16384,prepArgs)) return 0;
+            if(s.sides)
+            {
+                void* stateArgs[]={&s.sideState};
+                if(!s.launch(s.swapSides,1,stateArgs)||
+                   !s.check(cuMemcpyDtoDAsync(s.previousPositions,s.positions,size_t(s.vertexCount)*sizeof(gpu::btGpuXpbdVec),s.stream))) return 0;
+            }
     return true;
 }
 bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
@@ -1105,13 +1345,16 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
         void* averageArgs[]={&s.nodes,&s.copies,&s.copyActive,&s.accumulated,&s.count,&s.copyLanes,&dt,&positions};
         auto& batches=fast?s.fastBatches:s.batches;
         CUdeviceptr materialNodes=fast?s.copies:s.nodes,materialTets=fast?s.fastTets:s.tets;
-        if(s.hasMaterialDamping)
+        // TEMPORARY SWITCH: damping once per substep, as its iterations would in a row.
+        static const bool dampPerSubstep=std::getenv("BT_GPU_XPBD_DAMP_PER_SUBSTEP")!=nullptr;
+        int dampRepeats=dampPerSubstep?config->iterations:1;
+        if(s.hasMaterialDamping&&(!dampPerSubstep||k%config->iterations==0))
         {
             if(fast&&!s.launch(s.initializeCopies,s.count*s.copyLanes,copyArgs)) return 0;
             for(size_t c=1;c<batches.size();++c)
             {
                 int begin=batches[c-1],count=batches[c]-begin;
-                void* args[]={&materialNodes,&materialTets,&begin,&count,&dt};
+                void* args[]={&materialNodes,&materialTets,&begin,&count,&dt,&dampRepeats};
                 if(!s.launch(fast?s.dampFast:s.damp,count,args)) return 0;
             }
             if(fast&&!s.launch(s.averageCopies,s.count,averageArgs)) return 0;
@@ -1177,6 +1420,42 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
             void* args[]={&s.rigids,&s.joints,&begin,&count,&dt};
             if(!s.launch(s.solveJoints,count,args)) return 0;
         }
+        // The bound matters at the next search only, so the substep's last iteration clips.
+        if(s.motionLimit&&s.vertexCount&&(k+1)%config->iterations==0)
+        {
+            State::LimitArgs limit=s.limitArgs();
+            CUdeviceptr noNormals=0;
+            void* vertexArgs[]={&s.nodes,&s.limitStart,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&limit,&s.limitFactors,&noNormals};
+            void* triangleArgs[]={&s.nodes,&s.limitStart,&s.maps,&s.triangles,&s.movingTriangles,&s.movingLeafCount,&limit,&s.limitFactors,&noNormals};
+            void* vertexNormalArgs[]={&s.nodes,&s.limitStart,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&limit,&s.limitFactors,&s.limitNormals};
+            void* triangleNormalArgs[]={&s.nodes,&s.limitStart,&s.maps,&s.triangles,&s.movingTriangles,&s.movingLeafCount,&limit,&s.limitFactors,&s.limitNormals};
+            void* applyNormalArgs[]={&s.nodes,&s.limitStart,&s.limitNormals,&limit,&s.accumulated,&s.count,&dt,&s.limitStats};
+            // With the iteration's dt, the approach toward a clipped plane is taken back in full.
+            void* applyArgs[]={&s.nodes,&s.limitStart,&s.limitFactors,&s.accumulated,&s.count,&dt,&s.limitStats};
+            void* rigidArgs[]={&s.rigids,&s.rigidFactors,&s.rigidCount,&dt,&s.limitStats};
+            // Projection along the planes keeps the motion along them; the factors after it only catch what is left.
+            // TEMPORARY SWITCH: BT_GPU_XPBD_SEPARATE_CAPS=0 projects the caps together with the obstacle planes.
+            static const bool separateCaps=[]{const char* v=std::getenv("BT_GPU_XPBD_SEPARATE_CAPS");return !v||std::string(v)!="0";}();
+            int planeParts=separateCaps?1:3,capParts=2;
+            void* projectVertexArgs[]={&s.nodes,&s.limitStart,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&limit,&s.projectionSums,&s.projectionCounts,
+                &s.rigidProjectionSums,&s.rigidProjectionCounts,&planeParts};
+            void* projectCapArgs[]={&s.nodes,&s.limitStart,&s.maps,&s.motion,&s.movingVertices,&s.movingVertexCount,&limit,&s.projectionSums,&s.projectionCounts,
+                &s.rigidProjectionSums,&s.rigidProjectionCounts,&capParts};
+            void* projectTriangleArgs[]={&s.nodes,&s.limitStart,&s.maps,&s.triangles,&s.movingTriangles,&s.movingLeafCount,&limit,&s.projectionSums,&s.projectionCounts,
+                &s.rigidProjectionSums,&s.rigidProjectionCounts};
+            void* projectionArgs[]={&s.nodes,&s.projectionSums,&s.projectionCounts,&s.accumulated,&s.count,&dt,&s.limitStats};
+            void* rigidProjectionArgs[]={&s.rigids,&s.rigidProjectionSums,&s.rigidProjectionCounts,&s.rigidCount,&dt};
+            for(int pass=0;pass<State::projectionPasses;++pass)
+                if(!s.launch(s.projectVertexMotion,s.movingVertexCount,projectVertexArgs)||!s.launch(s.projectTriangleMotion,s.movingLeafCount,projectTriangleArgs)||
+                   !s.launch(s.applyProjection,s.count,projectionArgs)||!s.launch(s.applyRigidProjection,s.rigidCount,rigidProjectionArgs)) return 0;
+            if(separateCaps&&(!s.launch(s.projectVertexMotion,s.movingVertexCount,projectCapArgs)||!s.launch(s.applyProjection,s.count,projectionArgs)||
+                !s.launch(s.applyRigidProjection,s.rigidCount,rigidProjectionArgs))) return 0;
+            for(int pass=0;State::normalClip&&pass<State::normalPasses;++pass)
+                if(!s.launch(s.limitVertexMotion,s.movingVertexCount,vertexNormalArgs)||
+                   !s.launch(s.limitTriangleMotion,s.movingLeafCount,triangleNormalArgs)||!s.launch(s.applyNormalLimit,s.count,applyNormalArgs)) return 0;
+            if(!s.launch(s.limitVertexMotion,s.movingVertexCount,vertexArgs)||!s.launch(s.limitTriangleMotion,s.movingLeafCount,triangleArgs)||
+               !s.launch(s.applyMotionLimit,s.count,applyArgs)||!s.launch(s.applyRigidLimit,s.rigidCount,rigidArgs)) return 0;
+        }
         if((k+1)%config->iterations==0)
         {
             for(int v=0;v<config->velocityIterations && s.vertexCount;++v)
@@ -1209,6 +1488,18 @@ bool enqueueStep(State& s,const gpu::btGpuXpbdStep* config)
     }
     void* rigidCheck[]={&s.rigids,&s.rigidCount,&s.failure};
     return s.launch(s.checkRigids,s.rigidCount,rigidCheck);
+}
+// Deepest penetration of any surface contact after a step, from a fresh search.
+bool measurePenetration(State& s,float& deepest)
+{
+    CUfunction measure=nullptr;CUdeviceptr stats=0;size_t bytes=0;int values[8]={};
+    if(!s.check(cuModuleGetFunction(&measure,s.module,"measurePenetration"))||!s.check(cuModuleGetGlobal(&stats,&bytes,s.module,"penetrationStats"))||
+       !s.check(cuMemsetD32Async(stats,0,8,s.stream))||
+       !s.check(cuMemsetD32Async(s.accumulated,0,s.count*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))||!discoverSurfaceContacts(s,true)) return false;
+    void* args[]={&s.nodes,&s.accumulated,&s.maps,&s.triangles,&s.contactCache,&s.contactCount,&s.contactCapacity};
+    if(!s.launch(measure,16384,args)||!s.check(cuStreamSynchronize(s.stream))||!s.check(cuMemcpyDtoH(values,stats,sizeof(values)))) return false;
+    std::memcpy(&deepest,values+2,sizeof(float));
+    return true;
 }
 bool sameStep(const gpu::btGpuXpbdStep& a,const gpu::btGpuXpbdStep& b)
 {
@@ -1264,9 +1555,22 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
     const size_t rotationBytes=size_t(s.batches.back())*4*sizeof(float);
     if(config->materialMode==1 && rotationBytes && !s.check(cuMemcpyDtoDAsync(s.acceptedRotations,s.rotations,rotationBytes,s.stream))) return 0;
     if(!s.check(cuMemcpyDtoDAsync(s.acceptedNodes,s.nodes,nodeBytes,s.stream))) return 0;
+    if(config->penetrationTolerance>0&&!s.backupSides()) return 0;
+    float deepest=0;
+    const float tolerance=std::fabs(config->penetrationTolerance);
+    const bool measure=config->penetrationTolerance!=0&&s.vertexCount;
+    // The backup motion limit repeats a rejected step once with the limit on, at the same substeps.
+    for(int attempt=0;;++attempt)
+    {
+    const bool limited=s.motionLimit==1||(s.motionLimit==2&&attempt>0);
+    if(s.limitFlag)
+    {
+        const int stats[6]={0,0x3f800000,0,0,0,0};
+        if(!s.setLimit(limited)||!s.check(cuMemcpyHtoDAsync(s.limitStats,stats,sizeof(stats),s.stream))) return 0;
+    }
     float fullDt=config->dt;
     void* startArgs[]={&s.nodes,&s.targets,&s.driveStart,&s.targetCount,&fullDt};
-    const bool reuse=s.contactsReady&&!s.targetCount;
+    const bool reuse=s.contactsReady&&!s.targetCount&&attempt==0;
     s.contactsReady=false;
     if(!s.launch(s.startDrive,s.targetCount,startArgs)||
        !s.check(cuMemsetD32Async(s.accumulated,0,s.count*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))) return 0;
@@ -1274,6 +1578,9 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
     // First-substep discovery is shared with the callback query, independent of graph topology.
     if(!reuse&&!discoverSurfaceContacts(s,true)) return 0;
     if(!s.check(cuGraphLaunch(graphExec,s.stream)) || !s.check(cuStreamSynchronize(s.stream))) return 0;
+    deepest=0;
+    // The depth check sees the contacts' sides as the solver does.
+    if(measure&&!measurePenetration(s,deepest)) return 0;
     if(!s.check(cuMemcpyDtoH(&failure,s.failure,sizeof(failure)))) return 0;
     if(failure)
     {
@@ -1284,6 +1591,42 @@ int step(void* value,const gpu::btGpuXpbdStep* config)
         s.error=(failure==4?"Contact capacity exceeded":(failure==2?"Collision traversal stack overflow":"Nonfinite GPU state"));
         return 0;
     }
+    int stats[6]={};float largest=0;
+    if(s.limitFlag)
+    {
+        if(!s.check(cuMemcpyDtoH(stats,s.limitStats,sizeof(stats)))) return 0;
+        std::memcpy(&largest,&stats[3],sizeof(largest));
+    }
+    // TEMPORARY SWITCH: BT_GPU_XPBD_CLIP_TOLERANCE (scene units), a clip this large means contacts lag behind the limit: the
+    // step is repeated with more substeps as for penetration. Projections along planes do not count; they keep sliding.
+    static const float clipTolerance=[]{const char* v=std::getenv("BT_GPU_XPBD_CLIP_TOLERANCE");return v?float(std::atof(v)):0.f;}();
+    // TEMPORARY SWITCH: BT_GPU_XPBD_CAP_TOLERANCE (scene units), a cap clip this large held a node far off its predicted path
+    // (e.g. a fast rotation at few substeps), which distorts its elements: the step is repeated with more substeps.
+    static const float capTolerance=[]{const char* v=std::getenv("BT_GPU_XPBD_CAP_TOLERANCE");return v?float(std::atof(v)):0.f;}();
+    float capClip=0;
+    if(limited)
+    {
+        CUdeviceptr capPtr=0;size_t capBytes=0;
+        if(cuModuleGetGlobal(&capPtr,&capBytes,s.module,"largestCapClip")==CUDA_SUCCESS&&cuMemcpyDtoH(&capClip,capPtr,sizeof(capClip))==CUDA_SUCCESS)
+            cuMemsetD32(capPtr,0,1);
+    }
+    const bool clipped=limited&&((clipTolerance>0&&largest>clipTolerance)||(capTolerance>0&&capClip>capTolerance));
+    const bool rejected=measure&&config->penetrationTolerance>0&&(deepest>std::max(tolerance,s.acceptedPenetration+.5f*tolerance)||clipped);
+    if(rejected)
+    {
+        // Roll back; the caller repeats the step with more substeps.
+        if(rigidBytes&&!s.check(cuMemcpyDtoDAsync(s.rigids,s.acceptedRigids,rigidBytes,s.stream))) return 0;
+        if(config->materialMode==1 && rotationBytes && !s.check(cuMemcpyDtoDAsync(s.rotations,s.acceptedRotations,rotationBytes,s.stream))) return 0;
+        if(!s.check(cuMemcpyDtoDAsync(s.nodes,s.acceptedNodes,nodeBytes,s.stream))||!s.invalidateSearch()||!s.restoreSides()||!s.check(cuStreamSynchronize(s.stream))) return 0;
+        if(s.motionLimit==2&&attempt==0) continue;
+        return 2;
+    }
+    break;
+    }
+    // Penetration over the tolerance is a reference only once a step that may not be repeated left it; from then on
+    // a step may not leave it more than half the tolerance above the lowest it has been since.
+    if(measure&&tolerance>0)
+        s.acceptedPenetration=deepest<=tolerance?0.f:config->penetrationTolerance<0?deepest:std::min(s.acceptedPenetration>0?s.acceptedPenetration:deepest,deepest);
     if(s.impulseReporting && (!s.check(cuMemcpyDtoH(&s.lastImpulseCount,s.impulseCount,sizeof(int)))||
         !s.check(cuMemcpyDtoH(&s.lastImpulseOverflow,s.impulseOverflow,sizeof(int))))) return 0;
     return 1;
@@ -1343,7 +1686,7 @@ int contacts(void* value,int pairCount,const gpu::btGpuXpbdNotificationPair* pai
     if(s.rigidCount&&!s.check(cuMemcpyDtoDAsync(s.startRigids,s.rigids,size_t(s.rigidCount)*sizeof(gpu::btGpuXpbdRigid),s.stream))) return 0;
     if(!s.check(cuMemsetD32Async(s.failure,0,1,s.stream))||!s.check(cuMemsetD32Async(s.reportCount,0,1,s.stream))||
        !s.check(cuMemsetD32Async(s.accumulated,0,s.count*sizeof(gpu::btGpuXpbdVec)/sizeof(unsigned),s.stream))||
-       !prepareSurface(s)||!discoverSurfaceContacts(s)) return 0;
+       !prepareSurface(s)||!discoverSurfaceContacts(s,true)) return 0;
     void* reportArgs[]={&s.positions,&s.maps,&s.triangles,&s.vertexTriangles,&s.contactCache,&s.contactCount,&s.reports,&s.reportCount,&s.contactCapacity,&s.failure};
     if(!s.launch(s.reportContacts,s.contactCapacity,reportArgs)) return 0;
     if(!jobs.empty())

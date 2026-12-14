@@ -17,6 +17,7 @@
 #include "BulletDynamics/ConstraintSolver/btGeneric6DofSpring2Constraint.h"
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
 static int failures=0;
 static void require(bool value,const char* message)
 {
@@ -991,6 +992,13 @@ static void testAutomaticSubstepsThroughAttachments()
 
 int main()
 {
+    // TEMPORARY SWITCH: these checks cover the substep rule and impulse reporting without the motion limit and measured
+    // substeps, which are on by default (the core tests cover the limit).
+#ifdef _WIN32
+    _putenv_s("BT_GPU_XPBD_MOTION_LIMIT","0");_putenv_s("BT_GPU_XPBD_PENETRATION_TOLERANCE","0");
+#else
+    setenv("BT_GPU_XPBD_MOTION_LIMIT","0",1);setenv("BT_GPU_XPBD_PENETRATION_TOLERANCE","0",1);
+#endif
     testAutomaticSubsteps();
     testAutomaticSubstepsThroughAttachments();
     testCollisionFilterCache();

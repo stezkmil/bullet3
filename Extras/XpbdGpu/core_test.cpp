@@ -1,6 +1,7 @@
 #include "btGpuXpbdTgsApi.h"
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -606,6 +607,97 @@ void testOutsideStaticFace(const btGpuXpbdTgsApi* api,void* world)
     for(auto& node:nodes) require(distance(node.velocity,{0,0,0})<1.e-5&&std::fabs(node.position.y+.01)<1.e-6,
         "a point beyond a static face's edge is not pushed by its extended plane");
 }
+// TEMPORARY SWITCH: the motion limit is read when a world is created (BT_GPU_XPBD_MOTION_LIMIT).
+void setMotionLimit(const char* mode)
+{
+#ifdef _WIN32
+    _putenv_s("BT_GPU_XPBD_MOTION_LIMIT",mode);
+#else
+    setenv("BT_GPU_XPBD_MOTION_LIMIT",mode,1);
+#endif
+}
+// A small soft triangle over a static 1 mm sheet closed at top and bottom, run in a fresh world; returns the lowest
+// height any of its points reached and the final state.
+struct SheetRun { double lowest;btGpuXpbdNode nodes[3]; };
+SheetRun runOverSheet(const btGpuXpbdTgsApi* api,const char* mode,double height,btGpuXpbdVec velocity,btGpuXpbdStep step,int steps,bool openBack=false)
+{
+    setMotionLimit(mode);void* world=api->create(0);setMotionLimit("0");
+    SheetRun run={1.e30};
+    if(!world) { require(false,"motion limit world");return run; }
+    btGpuXpbdNode nodes[]={{{-.005,height,-.005},1,velocity,0},{{0,height,.005},1,velocity,0},{{.005,height,-.005},1,velocity,0}};
+    btGpuXpbdSurfaceVertex maps[11];
+    for(int i=0;i<3;++i) maps[i]={{i,-1,-1,-1},{1,0,0,0},{0,0,0},0};
+    const btGpuXpbdVec corners[]={{-1,0,-1},{-1,0,1},{1,0,1},{1,0,-1}};
+    for(int i=0;i<4;++i) { maps[i+3]={{-1,-1,-1,-1},{0,0,0,0},corners[i],1};maps[i+7]=maps[i+3];maps[i+7].offset.y=-.001; }
+    btGpuXpbdSurfaceTriangle faces[]={{{0,1,2}},{{3,4,5}},{{3,5,6}},{{7,9,8}},{{7,10,9}}};
+    // An open sheet with its normal facing away, as CAD surfaces often have.
+    if(openBack) { faces[1]={{3,5,4}};faces[2]={{3,6,5}}; }
+    require(api->upload(world,3,nodes,0,nullptr)!=0,"motion limit nodes");
+    require(api->surface(world,11,maps,openBack?3:5,faces,.0001,0)!=0,"motion limit surface");
+    for(int i=0;i<steps;++i)
+    {
+        require(api->step(world,&step)!=0,"motion limit step");
+        require(api->download(world,3,nodes)!=0,"motion limit result");
+        for(auto& node:nodes) run.lowest=std::fmin(run.lowest,node.position.y);
+    }
+    std::memcpy(run.nodes,nodes,sizeof(nodes));
+    api->destroy(world);return run;
+}
+// A small rigid triangle dropped onto the same sheet; returns the lowest height its points reached.
+double rigidOverSheet(const btGpuXpbdTgsApi* api,const char* mode,btGpuXpbdStep step,int steps)
+{
+    setMotionLimit(mode);void* world=api->create(0);setMotionLimit("0");
+    if(!world) { require(false,"rigid motion limit world");return -1; }
+    btGpuXpbdNode node={};auto r=rigidState(10);r.position={0,.05,0};r.linearVelocity={0,-10,0};
+    const btGpuXpbdVec offsets[]={{-.005,0,-.005},{0,0,.005},{.005,0,-.005}};
+    btGpuXpbdSurfaceVertex maps[11];
+    for(int i=0;i<3;++i) maps[i]={{-2,-1,-1,-1},{0,0,0,0},offsets[i],0};
+    const btGpuXpbdVec corners[]={{-1,0,-1},{-1,0,1},{1,0,1},{1,0,-1}};
+    for(int i=0;i<4;++i) { maps[i+3]={{-1,-1,-1,-1},{0,0,0,0},corners[i],1};maps[i+7]=maps[i+3];maps[i+7].offset.y=-.001; }
+    btGpuXpbdSurfaceTriangle faces[]={{{0,1,2}},{{3,4,5}},{{3,5,6}},{{7,9,8}},{{7,10,9}}};
+    require(api->upload(world,1,&node,0,nullptr)&&api->rigids(world,1,&r)&&api->surface(world,11,maps,5,faces,.0001,0),"rigid motion limit upload");
+    double lowest=1.e30;
+    for(int i=0;i<steps;++i)
+    {
+        require(api->step(world,&step)&&api->downloadRigids(world,1,&r),"rigid motion limit step");
+        const double x=r.orientation[0],y=r.orientation[1],z=r.orientation[2],w=r.orientation[3];
+        for(auto o:offsets) // y of the rotated offset
+            lowest=std::fmin(lowest,r.position.y+2*(x*y+w*z)*o.x+(1-2*(x*x+z*z))*o.y+2*(y*z-w*x)*o.z);
+    }
+    api->destroy(world);return lowest;
+}
+void testMotionLimit(const btGpuXpbdTgsApi* api)
+{
+    // 10 m/s onto the sheet with 2.5 cm of motion per substep: the limit lets nothing reach behind its top face.
+    const btGpuXpbdStep fast={.01,4,{0,0,0},0,0,4,0,0,1};
+    const SheetRun off=runOverSheet(api,"0",.05,{0,-10,0},fast,10),on=runOverSheet(api,"1",.05,{0,-10,0},fast,10);
+    std::printf("motion limit: fast drop lowest %g mm without the limit, %g mm with it\n",off.lowest*1000,on.lowest*1000);
+    require(on.lowest>-.00001,"a fast drop with the motion limit never crosses the sheet's top face");
+    require(on.nodes[0].position.y<.001,"the motion limit still lets the drop reach the sheet");
+    // Onto the back of an open face: the limit keeps the side the triangle came from.
+    const SheetRun backOff=runOverSheet(api,"0",.05,{0,-10,0},fast,10,true),backOn=runOverSheet(api,"1",.05,{0,-10,0},fast,10,true);
+    std::printf("motion limit: drop onto an open face's back, lowest %g mm without the limit, %g mm with it\n",backOff.lowest*1000,backOn.lowest*1000);
+    require(backOn.lowest>-.00001,"a fast drop onto the back of an open face stays on its side");
+    require(backOn.nodes[0].position.y<.001,"the motion limit lets the drop reach the face's back");
+    // An overlap present at the start is pushed out, not held by the limit.
+    const btGpuXpbdStep slow={.001,4,{0,0,0},0,0,4,0,0,1};
+    const SheetRun overlap=runOverSheet(api,"1",-.00005,{0,0,0},slow,20);
+    for(auto& node:overlap.nodes) require(node.position.y>-.00001,"the motion limit lets an initial overlap be pushed out");
+    // The limit acts toward faces only: sliding on the sheet and free fall away from it move as without it.
+    const btGpuXpbdStep resting={.001,4,{0,-9.81,0},0,0,4,0,0,1};
+    const SheetRun slideOff=runOverSheet(api,"0",.00005,{2,0,0},resting,30),slideOn=runOverSheet(api,"1",.00005,{2,0,0},resting,30);
+    std::printf("motion limit: sliding speed %g without the limit, %g with it; heights %g, %g mm\n",slideOff.nodes[0].velocity.x,slideOn.nodes[0].velocity.x,
+        slideOff.nodes[0].position.y*1000,slideOn.nodes[0].position.y*1000);
+    require(std::fabs(slideOn.nodes[0].velocity.x-slideOff.nodes[0].velocity.x)<.01*std::fabs(slideOff.nodes[0].velocity.x)+1.e-6,
+        "sliding keeps its tangential speed with the motion limit");
+    // A dynamic rigid is clipped as a whole.
+    const double rigidOff=rigidOverSheet(api,"0",fast,10),rigidOn=rigidOverSheet(api,"1",fast,10);
+    std::printf("motion limit: rigid drop lowest %g mm without the limit, %g mm with it\n",rigidOff*1000,rigidOn*1000);
+    require(rigidOn>-.00001,"a fast rigid drop with the motion limit never crosses the sheet's top face");
+    const btGpuXpbdStep fall={.01,1,{0,-9.81,0},0,0,4,0,0,1};
+    const SheetRun fallOff=runOverSheet(api,"0",1,{0,-5,0},fall,5),fallOn=runOverSheet(api,"1",1,{0,-5,0},fall,5);
+    for(int i=0;i<3;++i) require(distance(fallOn.nodes[i].position,fallOff.nodes[i].position)<1.e-6,"free fall is never clipped");
+}
 void testMouseSprings(const btGpuXpbdTgsApi* api,void* world)
 {
     btGpuXpbdNode node={{0,0,0},1,{0,0,0},0};
@@ -744,6 +836,7 @@ int main()
         config.iterations=3;
         require(api->step(world,&config)&&progress.empty(),"graph progress can be unregistered");
     }
+    testMotionLimit(api);
     testSoftContactMaterial(api,world);
     testOutsideStaticFace(api,world);
     testBroadGroundContact(api,world);

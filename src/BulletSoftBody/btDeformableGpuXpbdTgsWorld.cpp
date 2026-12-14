@@ -11,6 +11,7 @@
 #include "BulletCollision/CollisionShapes/btConcaveShape.h"
 #include "BulletCollision/CollisionShapes/btShapeHull.h"
 #include "BulletDynamics/ConstraintSolver/btGeneric6DofSpring2Constraint.h"
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -149,6 +150,36 @@ struct btDeformableGpuXpbdTgsWorld
             if(++calmSteps>=automaticSubstepCalmSteps) {automaticSubsteps=calmLevel;calmSteps=0;}
         }
         return {automaticSubsteps,required};
+    }
+
+    // Measured substeps: the force bound as above, otherwise the level holds until penetration repeats a step (raise) or
+    // the wait passes at it (try one level lower). A lower level counts as good once it holds for the whole wait; failing
+    // before that doubles the wait, holding halves it. Counted in steps: a failed try costs one step, so the longest wait
+    // bounds that cost to a few percent while keeping the drop quick.
+    static constexpr int measuredWaitShortest=automaticSubstepCalmSteps,measuredWaitLongest=4*automaticSubstepCalmSteps;
+    int measuredWait=measuredWaitShortest,measuredCalm=0,measuredProbation=0; // Probation: steps the level dropped to must still hold.
+    std::pair<int,double> chooseMeasuredSubsteps(double forceMotion,double margin)
+    {
+        const double required=std::ceil(std::sqrt(forceMotion/(.5*margin)));
+        int forced=automaticSubstepLevels[std::size(automaticSubstepLevels)-1];
+        for(int candidate:automaticSubstepLevels) if(candidate>=required) {forced=candidate;break;}
+        if(measuredProbation>0&&--measuredProbation==0) measuredWait=std::max(measuredWaitShortest,measuredWait/2);
+        if(forced>=automaticSubsteps) { automaticSubsteps=forced;measuredCalm=measuredProbation=0; }
+        else if(++measuredCalm>=measuredWait)
+        {
+            auto level=std::find(std::begin(automaticSubstepLevels),std::end(automaticSubstepLevels),automaticSubsteps);
+            if(level!=std::begin(automaticSubstepLevels)) { automaticSubsteps=std::max(forced,*(level-1));measuredProbation=measuredWait; }
+            measuredCalm=0;
+        }
+        return {automaticSubsteps,required};
+    }
+    int raiseMeasuredSubsteps()
+    {
+        if(measuredProbation>0) { measuredProbation=0;measuredWait=std::min(measuredWaitLongest,2*measuredWait); }
+        auto level=std::upper_bound(std::begin(automaticSubstepLevels),std::end(automaticSubstepLevels),automaticSubsteps);
+        if(level!=std::end(automaticSubstepLevels)) automaticSubsteps=*level;
+        measuredCalm=0;
+        return automaticSubsteps;
     }
 
     // Whether a body, its world bounds grown by how far it can move this step, can touch anything it collides
@@ -1089,7 +1120,23 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
         if(!cache.obstacleInReach(m_collisionObjects,filters,bounds,members,parts[p].object,parts[p].lower-grow,parts[p].upper+grow)) continue;
         forceMotion=std::max(forceMotion,motion);speedMotion=std::max(speedMotion,travel);
     }
-    const auto [automaticSubsteps,requiredSubsteps]=cache.chooseSubsteps(forceMotion,speedMotion,margin);
+    // TEMPORARY SWITCH: measured substeps; speed no longer raises them, a step that penetrates too deep is repeated with more.
+    // BT_GPU_XPBD_PENETRATION_TOLERANCE, default 0.1; 0 turns them off.
+    static const double penetrationTolerance=[]{const char* v=std::getenv("BT_GPU_XPBD_PENETRATION_TOLERANCE");return v?std::atof(v):.1;}();
+    // TEMPORARY SWITCH: with measured substeps, also ignore the force bound.
+    static const bool measuredOnly=std::getenv("BT_GPU_XPBD_MEASURED_ONLY")!=nullptr;
+    // TEMPORARY SWITCH: the motion limit keeps fast surfaces out of what they could cross, so speed needs fewer substeps:
+    // BT_GPU_XPBD_LIMIT_APPROACH scene units per substep (default 1, ten times automaticSubstepApproach; 0 ignores speed).
+    static const double limitSpeedScale=[]{
+        const char* limit=std::getenv("BT_GPU_XPBD_MOTION_LIMIT");if(limit&&std::atoi(limit)!=1) return 1.;
+        const char* v=std::getenv("BT_GPU_XPBD_LIMIT_APPROACH");const double approach=v?std::atof(v):1.;
+        return approach>0?automaticSubstepApproach/approach:0.;}();
+    // TEMPORARY SWITCH: BT_GPU_XPBD_FORCE_ALLOWANCE, force motion per substep in scene units for measured substeps (default 1;
+    // 0 is half the margin). Contacts no longer need the small default with the motion limit, but the solve still needs a few for the mouse.
+    static const double forceAllowance=[]{const char* v=std::getenv("BT_GPU_XPBD_FORCE_ALLOWANCE");return v?std::max(std::atof(v),0.):1.;}();
+    const auto [automaticSubsteps,requiredSubsteps]=penetrationTolerance>0?
+        cache.chooseMeasuredSubsteps(measuredOnly?0.:forceMotion,forceAllowance>0?2*forceAllowance*double(units):double(margin)):
+        cache.chooseSubsteps(forceMotion,speedMotion*limitSpeedScale,margin);
     m_gpuXpbdTgsSubstepsUsed=std::max(m_gpuXpbdTgsSubsteps,automaticSubsteps);
     m_gpuXpbdTgsSubstepLimitReached=requiredSubsteps>m_gpuXpbdTgsSubstepsUsed;
     m_gpuXpbdTgsContactSweep=btScalar(speedMotion/m_gpuXpbdTgsSubstepsUsed)/units;
@@ -1106,8 +1153,19 @@ void btDeformableMultiBodyDynamicsWorld::gpuXpbdTgsSingleStepSimulation(btScalar
     cache.hasTargets=!targets.empty();
     if(!cache.checked(api->springs(state,int(springs.size()),springs.data()))) { fail(cache.error);return; }
     if(!cache.checked(api->enableContactImpulses(state,m_gpuXpbdTgsReportImpulses))) { fail(cache.error);return; }
-    if(!cache.checked(api->forces(state,int(forces.size()),forces.data()))||!cache.checked(api->step(state,&config))||
-       !cache.checked(api->download(state,int(nodes.size()),nodes.data()))) { fail(cache.error);return; }
+    if(!cache.checked(api->forces(state,int(forces.size()),forces.data()))) { fail(cache.error);return; }
+    for(;;)
+    {
+        const bool canRaise=m_gpuXpbdTgsSubstepsUsed<automaticSubstepLevels[std::size(automaticSubstepLevels)-1];
+        config.penetrationTolerance=canRaise?penetrationTolerance:-penetrationTolerance;
+        const int result=api->step(state,&config);
+        if(!cache.checked(result)) { fail(cache.error);return; }
+        if(result!=2) break;
+        m_gpuXpbdTgsSubstepsUsed=std::max(m_gpuXpbdTgsSubsteps,cache.raiseMeasuredSubsteps());
+        config.substeps=m_gpuXpbdTgsSubstepsUsed;
+        m_gpuXpbdTgsContactSweep=btScalar(speedMotion/m_gpuXpbdTgsSubstepsUsed)/units;
+    }
+    if(!cache.checked(api->download(state,int(nodes.size()),nodes.data()))) { fail(cache.error);return; }
     if(!cache.checked(api->downloadRigids(state,int(rigidStates.size()),rigidStates.data()))) {fail(cache.error);return;}
     for(int r=0;r<int(rigidBodies.size());++r)
     {

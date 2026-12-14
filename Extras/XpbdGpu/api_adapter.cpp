@@ -16,7 +16,7 @@ template<> struct Fields<gpu::btGpuXpbdNode> : FieldsbtGpuXpbdNode {};
 struct FieldsbtGpuXpbdTet { template<class T> static auto get(T& v) { return std::tie(v.nodes,v.inverseRest,v.volume,v.young,v.poisson,v.damping); } };
 template<> struct Fields<btGpuXpbdTet> : FieldsbtGpuXpbdTet {};
 template<> struct Fields<gpu::btGpuXpbdTet> : FieldsbtGpuXpbdTet {};
-struct FieldsbtGpuXpbdStep { template<class T> static auto get(T& v) { return std::tie(v.dt,v.substeps,v.gravity,v.settlingSpeed,v.settlingDamping,v.iterations,v.settlingBegin,v.settlingEnd,v.velocityIterations,v.materialMode); } };
+struct FieldsbtGpuXpbdStep { template<class T> static auto get(T& v) { return std::tie(v.dt,v.substeps,v.gravity,v.settlingSpeed,v.settlingDamping,v.iterations,v.settlingBegin,v.settlingEnd,v.velocityIterations,v.materialMode,v.penetrationTolerance); } };
 template<> struct Fields<btGpuXpbdStep> : FieldsbtGpuXpbdStep {};
 template<> struct Fields<gpu::btGpuXpbdStep> : FieldsbtGpuXpbdStep {};
 struct FieldsbtGpuXpbdSurfaceVertex { template<class T> static auto get(T& v) { return std::tie(v.nodes,v.weights,v.offset,v.body); } };

@@ -31,6 +31,7 @@ struct btGpuXpbdStep
     int settlingBegin,settlingEnd;
     int velocityIterations;
     int materialMode;
+    float penetrationTolerance;
 };
 struct btGpuXpbdSurfaceVertex
 {
@@ -145,6 +146,6 @@ struct btGpuXpbdTgsApi
 }
 const gpu::btGpuXpbdTgsApi* gpuApi();
 
-static_assert(sizeof(gpu::btGpuXpbdNode)==56 && sizeof(gpu::btGpuXpbdTet)==140 && sizeof(gpu::btGpuXpbdStep)==48,"FP32 simulation layout");
+static_assert(sizeof(gpu::btGpuXpbdNode)==56 && sizeof(gpu::btGpuXpbdTet)==140 && sizeof(gpu::btGpuXpbdStep)==52,"FP32 simulation layout");
 static_assert(sizeof(gpu::btGpuXpbdSurfaceVertex)==48 && sizeof(gpu::btGpuXpbdRigid)==112 && sizeof(gpu::btGpuXpbdEndpoint)==60,"FP32 coupling layout");
 static_assert(sizeof(gpu::btGpuXpbdContactReport)==64 && sizeof(gpu::btGpuXpbdContactImpulse)==68,"FP32 report layout");

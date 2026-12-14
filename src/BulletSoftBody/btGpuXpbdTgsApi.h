@@ -3,7 +3,7 @@
 
 // ABI 17 describes the CUDA devices and the one in use.
 // POD boundary independent of Bullet's float/double scalar configuration.
-constexpr int BT_GPU_XPBD_ABI_VERSION = 17;
+constexpr int BT_GPU_XPBD_ABI_VERSION = 18;
 struct btGpuXpbdVec { double x, y, z; };
 struct btGpuXpbdNode
 {
@@ -28,6 +28,11 @@ struct btGpuXpbdStep
     int settlingBegin,settlingEnd; // end=0 selects all nodes.
     int velocityIterations;
     int materialMode; // 0: accurate direct StVK, 1: fast partitioned corotated.
+    // Above 0: a step that leaves contacts penetrating deeper than this is rolled back and step returns 2, so the caller can
+    // repeat it with more substeps. Below 0: the step is not repeatable; penetration it leaves over -tolerance becomes the
+    // reference, and later steps are rolled back only above the lowest penetration since plus half the tolerance.
+    // TEMPORARY: measured-substeps prototype.
+    double penetrationTolerance;
 };
 struct btGpuXpbdSurfaceVertex
 {
@@ -145,5 +150,5 @@ struct btGpuXpbdTgsApi
 };
 static_assert(sizeof(btGpuXpbdRigid)==200 && sizeof(btGpuXpbdEndpoint)==80 && sizeof(btGpuXpbdAttachment)==168, "Rigid GPU ABI mismatch");
 using btGpuXpbdTgsGetApi = const btGpuXpbdTgsApi* (*)(int);
-static_assert(sizeof(btGpuXpbdNode)==64 && sizeof(btGpuXpbdTet)==120 && sizeof(btGpuXpbdStep)==80, "GPU XPBD ABI mismatch");
+static_assert(sizeof(btGpuXpbdNode)==64 && sizeof(btGpuXpbdTet)==120 && sizeof(btGpuXpbdStep)==88, "GPU XPBD ABI mismatch");
 #endif
